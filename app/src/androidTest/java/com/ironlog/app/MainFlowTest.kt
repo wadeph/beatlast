@@ -1,0 +1,370 @@
+package com.ironlog.app
+
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.ironlog.app.domain.SetType
+import com.ironlog.app.domain.Units
+import com.ironlog.app.domain.WeightUnit
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * End-to-end checks against a real Room database on the device.
+ *
+ * Covers the main flow the user asked to verify: log a workout, reopen the app mid-session,
+ * finish it, then start the routine again and see the previous results.
+ */
+@RunWith(AndroidJUnit4::class)
+class MainFlowTest {
+
+    private lateinit var device: TestDevice
+
+    @Before
+    fun setUp() = runBlocking {
+        device = TestDevice("phone", "device-A")
+        device.repository.seedIfNeeded()
+    }
+
+    @After
+    fun tearDown() = device.close()
+
+    @Test
+    fun exampleRoutinesAreAvailableImmediately() = runBlocking {
+        val routines = device.repository.observeRoutines().first()
+        assertTrue(routines.any { it.name.contains("Push") })
+        assertTrue(routines.any { it.name.contains("Pull") })
+        assertTrue(routines.any { it.name.contains("Legs") })
+    }
+
+    @Test
+    fun previousResultsAppearOnTheNextSession() = runBlocking {
+        // First workout: 80 kg for 10, 9, 8.
+        val first = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(first)
+            .first { it.exerciseId == "builtin:bench-press" }
+        val sets = device.repository.sessionSets(first).filter { it.sessionExerciseId == bench.id }
+        val reps = listOf(10, 9, 8)
+        sets.forEachIndexed { index, set ->
+            device.repository.updateSetValues(set.id, 80.0, reps[index], null)
+            device.repository.completeSet(set.id)
+        }
+        device.repository.finishSession(first)
+
+        // Second workout: previous results must line up row by row.
+        val second = device.repository.startSessionFromRoutine("seed:routine-push")
+        val previous = device.repository.previousResults("builtin:bench-press", second)
+        assertNotNull(previous)
+        previous!!
+
+        assertEquals(3, previous.working.size)
+        assertEquals(listOf(10, 9, 8), previous.working.map { it.reps })
+        assertTrue(previous.working.all { it.weightKg == 80.0 })
+
+        // Row 1 shows 10, row 2 shows 9, row 3 shows 8.
+        assertEquals(10, previous.forRow(SetType.WORKING, 0)!!.reps)
+        assertEquals(9, previous.forRow(SetType.WORKING, 1)!!.reps)
+        assertEquals(8, previous.forRow(SetType.WORKING, 2)!!.reps)
+    }
+
+    @Test
+    fun copyingAPreviousResultFillsTodaysSet() = runBlocking {
+        val first = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(first)
+            .first { it.exerciseId == "builtin:bench-press" }
+        val sets = device.repository.sessionSets(first).filter { it.sessionExerciseId == bench.id }
+        sets.forEach { device.repository.updateSetValues(it.id, 80.0, 10, 2) }
+        sets.forEach { device.repository.completeSet(it.id) }
+        device.repository.finishSession(first)
+
+        val second = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench2 = device.repository.sessionExercises(second)
+            .first { it.exerciseId == "builtin:bench-press" }
+        val secondSets = device.repository.sessionSets(second).filter { it.sessionExerciseId == bench2.id }
+        val previous = device.repository.previousResults("builtin:bench-press", second)!!
+
+        device.repository.copyPreviousIntoSet(secondSets[0].id, previous.working[0])
+
+        val updated = device.repository.sessionSets(second).first { it.id == secondSets[0].id }
+        assertEquals(80.0, updated.weightKg, 0.001)
+        assertEquals(10, updated.reps)
+        assertEquals(2, updated.rir)
+    }
+
+    @Test
+    fun reopeningMidSessionKeepsEveryLoggedSet() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(sessionId)
+            .first { it.exerciseId == "builtin:bench-press" }
+        val sets = device.repository.sessionSets(sessionId).filter { it.sessionExerciseId == bench.id }
+
+        device.repository.updateSetValues(sets[0].id, 80.0, 10, null)
+        device.repository.completeSet(sets[0].id)
+        device.repository.updateSetValues(sets[1].id, 80.0, 9, null)
+
+        // Simulate the app being closed and reopened: a fresh read of the same database.
+        val inProgress = device.repository.inProgressSession()
+        assertNotNull(inProgress)
+        assertEquals(sessionId, inProgress!!.id)
+        assertNull(inProgress.finishedAt)
+
+        val reloaded = device.repository.sessionSets(sessionId)
+            .filter { it.sessionExerciseId == bench.id }
+        assertTrue(reloaded.first { it.id == sets[0].id }.completed)
+        assertEquals(80.0, reloaded.first { it.id == sets[0].id }.weightKg, 0.001)
+        // The partially entered set is preserved too.
+        assertEquals(9, reloaded.first { it.id == sets[1].id }.reps)
+        assertFalse(reloaded.first { it.id == sets[1].id }.completed)
+    }
+
+    @Test
+    fun restTimerSurvivesReopening() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(sessionId)
+            .first { it.exerciseId == "builtin:bench-press" }
+        val set = device.repository.sessionSets(sessionId).first { it.sessionExerciseId == bench.id }
+
+        device.repository.updateSetValues(set.id, 80.0, 10, null)
+        val endsAt = device.repository.completeSet(set.id)
+        assertNotNull("Completing a working set starts the rest timer", endsAt)
+
+        // Reopen: the persisted end time is still there, so the remaining time is correct.
+        val session = device.repository.inProgressSession()!!
+        assertNotNull(session.restEndsAt)
+        assertEquals(endsAt, session.restEndsAt)
+        val remaining = session.restEndsAt!! - System.currentTimeMillis()
+        assertTrue("Remaining time is positive and close to the programmed rest", remaining > 0)
+        assertTrue(remaining <= bench.restSeconds * 1000L)
+    }
+
+    @Test
+    fun addingThirtySecondsAndSkippingTheTimer() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(sessionId)
+            .first { it.exerciseId == "builtin:bench-press" }
+        val set = device.repository.sessionSets(sessionId).first { it.sessionExerciseId == bench.id }
+        device.repository.updateSetValues(set.id, 80.0, 10, null)
+        val endsAt = device.repository.completeSet(set.id)!!
+
+        device.repository.addRestSeconds(sessionId, 30)
+        val extended = device.repository.inProgressSession()!!
+        assertEquals(endsAt + 30_000L, extended.restEndsAt)
+
+        device.repository.skipRest(sessionId)
+        assertNull(device.repository.inProgressSession()!!.restEndsAt)
+    }
+
+    @Test
+    fun warmUpSetsDoNotStartTheRestTimer() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(sessionId)
+            .first { it.exerciseId == "builtin:bench-press" }
+        device.repository.addSet(bench.id, SetType.WARMUP)
+        val warmup = device.repository.sessionSets(sessionId)
+            .filter { it.sessionExerciseId == bench.id }
+            .first { it.type == SetType.WARMUP.name }
+
+        device.repository.updateSetValues(warmup.id, 40.0, 12, null)
+        val endsAt = device.repository.completeSet(warmup.id)
+        assertNull("Warm-ups must not start the rest timer", endsAt)
+    }
+
+    @Test
+    fun undoRestoresAnAccidentallyCompletedSet() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(sessionId)
+            .first { it.exerciseId == "builtin:bench-press" }
+        val set = device.repository.sessionSets(sessionId).first { it.sessionExerciseId == bench.id }
+
+        device.repository.updateSetValues(set.id, 80.0, 10, null)
+        device.repository.completeSet(set.id)
+        assertTrue(device.repository.sessionSets(sessionId).first { it.id == set.id }.completed)
+
+        device.repository.uncompleteSet(set.id)
+        val restored = device.repository.sessionSets(sessionId).first { it.id == set.id }
+        assertFalse(restored.completed)
+        assertNull(restored.completedAt)
+        // Undoing also clears the timer the completion started.
+        assertNull(device.repository.inProgressSession()!!.restEndsAt)
+    }
+
+    @Test
+    fun midWorkoutChangesStayInTheSessionUnlessTheRoutineIsUpdated() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val before = device.repository.observeRoutineDetail("seed:routine-push").first()!!.items.size
+
+        device.repository.addExerciseToSession(sessionId, "builtin:dip")
+        val sessionExercises = device.repository.sessionExercises(sessionId)
+        assertTrue(sessionExercises.any { it.exerciseId == "builtin:dip" })
+
+        // The routine is untouched until the user asks for it.
+        val after = device.repository.observeRoutineDetail("seed:routine-push").first()!!.items.size
+        assertEquals(before, after)
+
+        device.repository.finishSession(sessionId)
+        device.repository.updateRoutineFromSession(sessionId)
+        val updated = device.repository.observeRoutineDetail("seed:routine-push").first()!!.items.size
+        assertEquals(before + 1, updated)
+    }
+
+    @Test
+    fun skippedExerciseIsExcludedFromHistory() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val exercises = device.repository.sessionExercises(sessionId)
+        val bench = exercises.first { it.exerciseId == "builtin:bench-press" }
+        val sets = device.repository.sessionSets(sessionId).filter { it.sessionExerciseId == bench.id }
+        sets.forEach { device.repository.updateSetValues(it.id, 80.0, 10, null) }
+        sets.forEach { device.repository.completeSet(it.id) }
+        device.repository.setExerciseSkipped(bench.id, true)
+        device.repository.finishSession(sessionId)
+
+        val history = device.repository.exerciseHistory()
+        assertFalse(history.any { it.exerciseId == "builtin:bench-press" && !it.skipped })
+    }
+
+    @Test
+    fun unitSwitchPreservesRecordedWeights() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(sessionId)
+            .first { it.exerciseId == "builtin:bench-press" }
+        val sets = device.repository.sessionSets(sessionId).filter { it.sessionExerciseId == bench.id }
+        sets.forEach { device.repository.updateSetValues(it.id, 82.5, 10, null) }
+        sets.forEach { device.repository.completeSet(it.id) }
+        device.repository.finishSession(sessionId)
+
+        device.repository.setUnit(WeightUnit.LB)
+        val stored = device.repository.exerciseHistory()
+            .first { it.exerciseId == "builtin:bench-press" }
+            .workingSets
+        assertEquals(82.5, stored.first().weightKg, 0.001)
+        // Display converts without touching storage.
+        assertEquals(181.88, Units.toDisplay(stored.first().weightKg, WeightUnit.LB), 0.01)
+    }
+
+    @Test
+    fun warmUpsAreExcludedFromWeeklyVolume() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(sessionId)
+            .first { it.exerciseId == "builtin:bench-press" }
+        device.repository.addSet(bench.id, SetType.WARMUP)
+
+        val all = device.repository.sessionSets(sessionId).filter { it.sessionExerciseId == bench.id }
+        all.forEach { set ->
+            val isWarmup = set.type == SetType.WARMUP.name
+            device.repository.updateSetValues(set.id, if (isWarmup) 40.0 else 80.0, 10, null)
+            device.repository.completeSet(set.id)
+        }
+        device.repository.finishSession(sessionId)
+
+        val history = device.repository.exerciseHistory()
+        val volume = com.ironlog.app.domain.Progress.weeklyVolume(history, System.currentTimeMillis())
+        val chest = volume.muscles.firstOrNull { it.muscle.name == "CHEST" }
+        assertNotNull(chest)
+        // Three working sets only; the warm-up is not counted.
+        assertEquals(3, chest!!.workingSets)
+    }
+
+    @Test
+    fun bodyweightExerciseRecordsZeroWeight() = runBlocking {
+        val sessionId = device.repository.startEmptySession()
+        device.repository.addExerciseToSession(sessionId, "builtin:push-up")
+        val exercise = device.repository.sessionExercises(sessionId).first()
+        assertTrue(exercise.isBodyweight)
+
+        val set = device.repository.sessionSets(sessionId).first()
+        device.repository.updateSetValues(set.id, 0.0, 15, null)
+        device.repository.completeSet(set.id)
+        device.repository.finishSession(sessionId)
+
+        val logged = device.repository.exerciseHistory().first { it.exerciseId == "builtin:push-up" }
+        assertEquals(0.0, logged.workingSets.first().weightKg, 0.001)
+        assertEquals(15, logged.workingSets.first().reps)
+    }
+
+    @Test
+    fun historyHighlightsProgressBetweenSessions() = runBlocking {
+        // Session 1: 80 kg × 10
+        val first = device.repository.startSessionFromRoutine("seed:routine-push")
+        var bench = device.repository.sessionExercises(first).first { it.exerciseId == "builtin:bench-press" }
+        var sets = device.repository.sessionSets(first).filter { it.sessionExerciseId == bench.id }
+        sets.forEach { device.repository.updateSetValues(it.id, 80.0, 10, null) }
+        sets.forEach { device.repository.completeSet(it.id) }
+        device.repository.finishSession(first)
+
+        // Session 2: 80 kg × 12 (more reps at the same weight)
+        val second = device.repository.startSessionFromRoutine("seed:routine-push")
+        bench = device.repository.sessionExercises(second).first { it.exerciseId == "builtin:bench-press" }
+        sets = device.repository.sessionSets(second).filter { it.sessionExerciseId == bench.id }
+        sets.forEach { device.repository.updateSetValues(it.id, 80.0, 12, null) }
+        sets.forEach { device.repository.completeSet(it.id) }
+        device.repository.finishSession(second)
+
+        val history = com.ironlog.app.domain.Progress.buildHistory(
+            device.repository.historyForExercise("builtin:bench-press")
+        )
+        val latest = history.first()
+        assertTrue(latest.sets.all { it.moreRepsAtSameWeight })
+    }
+
+    @Test
+    fun progressionCueAppearsForPartialTopOfRange() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(sessionId)
+            .first { it.exerciseId == "builtin:bench-press" }
+        val sets = device.repository.sessionSets(sessionId).filter { it.sessionExerciseId == bench.id }
+        val reps = listOf(12, 12, 10)
+        sets.forEachIndexed { index, set ->
+            device.repository.updateSetValues(set.id, 80.0, reps[index], null)
+            device.repository.completeSet(set.id)
+        }
+        device.repository.finishSession(sessionId)
+
+        val next = device.repository.startSessionFromRoutine("seed:routine-push")
+        val snapshot = device.repository.lastFinishedSnapshot("builtin:bench-press", next)
+        val cue = com.ironlog.app.domain.Progression.evaluate(
+            programmedSets = 3,
+            repMin = 8,
+            repMax = 12,
+            incrementKg = 2.5,
+            lastSession = snapshot
+        )
+        assertTrue(cue is com.ironlog.app.domain.ProgressionCue.AimForAnotherRep)
+        assertEquals(11, (cue as com.ironlog.app.domain.ProgressionCue.AimForAnotherRep).targetReps)
+    }
+
+    @Test
+    fun backupExportAndImportRoundTrip() = runBlocking {
+        val sessionId = device.repository.startSessionFromRoutine("seed:routine-push")
+        val bench = device.repository.sessionExercises(sessionId)
+            .first { it.exerciseId == "builtin:bench-press" }
+        val sets = device.repository.sessionSets(sessionId).filter { it.sessionExerciseId == bench.id }
+        sets.forEach { device.repository.updateSetValues(it.id, 80.0, 10, null) }
+        sets.forEach { device.repository.completeSet(it.id) }
+        device.repository.finishSession(sessionId)
+
+        val backup = device.repository.exportBackup()
+        assertTrue(backup.sessions.isNotEmpty())
+        assertTrue(backup.sets.isNotEmpty())
+
+        // Import into a second, empty device.
+        val other = TestDevice("other", "device-B")
+        try {
+            val imported = other.repository.importBackup(backup)
+            assertTrue(imported > 0)
+            val history = other.repository.exerciseHistory()
+            assertTrue(history.any { it.exerciseId == "builtin:bench-press" })
+            assertEquals(80.0, history.first { it.exerciseId == "builtin:bench-press" }
+                .workingSets.first().weightKg, 0.001)
+        } finally {
+            other.close()
+        }
+    }
+}
