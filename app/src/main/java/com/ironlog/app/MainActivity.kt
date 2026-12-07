@@ -178,11 +178,11 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
                 showSettings -> SettingsScreen(
                     state = settingsState,
                     signInIntentProvider = { container.accountManager.signInIntent() },
-                    accountFromResult = { container.accountManager.accountFromIntent(it)?.name },
+                    signInResultOf = { container.accountManager.handleSignInResult(it) },
                     onUnitChange = settingsViewModel::setUnit,
                     onProgressionCueChange = settingsViewModel::setProgressionCue,
                     onSyncEnabledChange = settingsViewModel::setSyncEnabled,
-                    onAccountConnected = settingsViewModel::onAccountConnected,
+                    onSignInResult = settingsViewModel::onSignInResult,
                     onAccountDisconnected = settingsViewModel::onAccountDisconnected,
                     onSyncNow = settingsViewModel::syncNow,
                     onResolveConflict = settingsViewModel::resolveConflict,

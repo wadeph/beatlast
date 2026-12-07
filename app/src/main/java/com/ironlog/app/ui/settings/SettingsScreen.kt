@@ -47,11 +47,11 @@ import java.util.Locale
 fun SettingsScreen(
     state: SettingsUiState,
     signInIntentProvider: () -> android.content.Intent,
-    accountFromResult: (android.content.Intent?) -> String?,
+    signInResultOf: (android.content.Intent?) -> com.ironlog.app.SignInResult,
+    onSignInResult: (com.ironlog.app.SignInResult) -> Unit,
     onUnitChange: (WeightUnit) -> Unit,
     onProgressionCueChange: (Boolean) -> Unit,
     onSyncEnabledChange: (Boolean) -> Unit,
-    onAccountConnected: (String?) -> Unit,
     onAccountDisconnected: () -> Unit,
     onSyncNow: () -> Unit,
     onResolveConflict: (String, String) -> Unit,
@@ -67,8 +67,9 @@ fun SettingsScreen(
     val signInLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val email = accountFromResult(result.data)
-        onAccountConnected(email)
+        // The outcome is passed through unchanged so a failure reaches the user with its
+        // reason, instead of silently leaving the status at "Not connected".
+        onSignInResult(signInResultOf(result.data))
     }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -210,10 +211,14 @@ fun SettingsScreen(
                         modifier = Modifier.testTag("sync-status")
                     )
                     if (state.syncMessage.isNotBlank()) {
+                        val isFailure = state.syncState == SyncState.NEEDS_RECONNECT ||
+                            state.syncState == SyncState.ERROR
                         Text(
                             state.syncMessage,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (isFailure) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("sync-message")
                         )
                     }
                     Text(

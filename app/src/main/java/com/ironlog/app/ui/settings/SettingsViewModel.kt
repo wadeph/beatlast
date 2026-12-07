@@ -92,15 +92,22 @@ class SettingsViewModel(
 
     fun refreshStatus() {
         viewModelScope.launch {
+            val prefs = repository.prefs()
             val coordinator = container.syncCoordinator()
             if (coordinator == null) {
-                val prefs = repository.prefs()
+                // No usable backend. Preserve a recorded failure (for example a rejected
+                // sign-in) so its diagnosis is not overwritten with a bare "Not connected".
+                val recorded = runCatching { SyncState.valueOf(prefs.lastSyncStatus) }
+                    .getOrDefault(SyncState.NOT_CONNECTED)
+                val state = when {
+                    !prefs.syncEnabled -> SyncState.DISABLED
+                    recorded == SyncState.NEEDS_RECONNECT || recorded == SyncState.ERROR -> recorded
+                    else -> SyncState.NOT_CONNECTED
+                }
                 _state.value = _state.value.copy(
                     backendName = if (container.useSimulatedDrive) "Simulated Drive" else "",
-                    syncState = when {
-                        !prefs.syncEnabled -> SyncState.DISABLED
-                        else -> SyncState.NOT_CONNECTED
-                    },
+                    syncState = state,
+                    syncMessage = prefs.lastSyncMessage,
                     pendingChanges = 0
                 )
                 return@launch
@@ -141,20 +148,50 @@ class SettingsViewModel(
         }
     }
 
-    fun onAccountConnected(email: String?) {
+    /**
+     * Applies the outcome of the Google sign-in activity.
+     *
+     * A failure must never be recorded as a successful connection, otherwise Settings claims
+     * to be connected while no account is actually usable.
+     */
+    fun onSignInResult(result: com.ironlog.app.SignInResult) {
         viewModelScope.launch {
             val prefs = repository.prefs()
-            repository.savePrefsRaw(
-                prefs.copy(
-                    syncEnabled = true,
-                    accountEmail = email,
-                    lastSyncStatus = SyncState.PENDING.name,
-                    lastSyncMessage = "Connected. First sync will run in the background."
-                )
-            )
-            container.accountManager.rememberEmail(email)
-            // An immediate pass brings existing Drive data down on a second device.
-            requestBackgroundSync()
+            when (result) {
+                is com.ironlog.app.SignInResult.Connected -> {
+                    repository.savePrefsRaw(
+                        prefs.copy(
+                            syncEnabled = true,
+                            accountEmail = result.email,
+                            lastSyncStatus = SyncState.PENDING.name,
+                            lastSyncMessage = "Connected. First sync will run in the background."
+                        )
+                    )
+                    container.accountManager.rememberEmail(result.email)
+                    // An immediate pass brings existing Drive data down on a second device.
+                    requestBackgroundSync()
+                }
+
+                is com.ironlog.app.SignInResult.Cancelled -> {
+                    _state.value = _state.value.copy(
+                        message = "Sign-in cancelled. No account was connected."
+                    )
+                }
+
+                is com.ironlog.app.SignInResult.Failed -> {
+                    repository.savePrefsRaw(
+                        prefs.copy(
+                            accountEmail = null,
+                            lastSyncStatus = SyncState.NEEDS_RECONNECT.name,
+                            lastSyncMessage = "${result.message} ${result.hint}"
+                        )
+                    )
+                    container.accountManager.rememberEmail(null)
+                    _state.value = _state.value.copy(
+                        message = "${result.message}\n\n${result.hint}"
+                    )
+                }
+            }
             refreshStatus()
         }
     }
