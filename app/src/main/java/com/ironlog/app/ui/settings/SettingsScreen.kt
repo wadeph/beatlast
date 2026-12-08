@@ -30,8 +30,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.ironlog.app.domain.Units
 import com.ironlog.app.domain.WeightUnit
@@ -62,6 +65,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
     var pendingExport by remember { mutableStateOf<String?>(null) }
     val formatter = remember { SimpleDateFormat("d MMM yyyy HH:mm", Locale.getDefault()) }
     val signInLauncher = rememberLauncherForActivityResult(
@@ -262,6 +266,45 @@ fun SettingsScreen(
                             onClick = onAccountDisconnected,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         ) { Text("Disconnect") }
+                    }
+
+                    // The exact pair Google Cloud matches an Android OAuth client against,
+                    // read from the installed APK so it is right even after re-signing.
+                    if (state.packageName.isNotBlank()) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "OAuth client details",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            "Package: ${state.packageName}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.testTag("oauth-package")
+                        )
+                        val sha1 = state.signingSha1
+                        if (sha1 == null) {
+                            Text(
+                                "SHA-1: unavailable on this device",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("oauth-sha1")
+                            )
+                        } else {
+                            Text(
+                                "SHA-1: $sha1",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.testTag("oauth-sha1")
+                            )
+                            TextButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(sha1))
+                                },
+                                modifier = Modifier.heightIn(min = 44.dp)
+                            ) { Text("Copy SHA-1") }
+                        }
                     }
 
                     Spacer(Modifier.height(8.dp))

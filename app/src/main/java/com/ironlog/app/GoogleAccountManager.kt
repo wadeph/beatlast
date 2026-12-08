@@ -3,6 +3,9 @@ package com.ironlog.app
 import android.accounts.Account
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.Signature
+import android.os.Build
 import android.util.Log
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInAccount
@@ -11,6 +14,7 @@ import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import com.ironlog.app.sync.drive.GoogleDriveBackend
+import java.security.MessageDigest
 
 /**
  * Outcome of a sign-in attempt, so the UI can explain a failure instead of silently falling
@@ -61,6 +65,49 @@ class GoogleAccountManager(private val context: Context) {
     }
 
     fun currentEmail(): String? = currentAccount()?.name
+
+    /** The package name Google Cloud needs, read from the installed app rather than hardcoded. */
+    fun appPackageName(): String = context.packageName
+
+    /**
+     * SHA-1 of the certificate this APK is actually signed with, as colon-separated upper-case
+     * hex — exactly the form Google Cloud Console asks for.
+     *
+     * Read from the installed package rather than documented, so a re-signed build (for example
+     * a release certificate) reports its own fingerprint instead of a stale one. Returns null
+     * if the signature cannot be read, which must never break sign-in itself.
+     */
+    fun signingCertificateSha1(): String? = try {
+        val signature = signingCertificates().firstOrNull()
+        if (signature == null) {
+            Log.w(TAG, "No signing certificate found for ${appPackageName()}")
+            null
+        } else {
+            MessageDigest.getInstance("SHA-1")
+                .digest(signature.toByteArray())
+                .joinToString(":") { byte -> "%02X".format(byte) }
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Could not read signing certificate", e)
+        null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun signingCertificates(): Array<Signature> {
+        val pm = context.packageManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = pm.getPackageInfo(appPackageName(), PackageManager.GET_SIGNING_CERTIFICATES)
+            val signingInfo = info.signingInfo
+            when {
+                signingInfo == null -> emptyArray()
+                signingInfo.hasMultipleSigners() -> signingInfo.apkContentsSigners
+                else -> signingInfo.signingCertificateHistory
+            }
+        } else {
+            pm.getPackageInfo(appPackageName(), PackageManager.GET_SIGNATURES).signatures
+                ?: emptyArray()
+        }
+    }
 
     /**
      * Reads the result of the sign-in activity.
@@ -125,10 +172,19 @@ class GoogleAccountManager(private val context: Context) {
     }
 
     private fun hintFor(statusCode: Int): String = when (statusCode) {
-        CommonStatusCodes.DEVELOPER_ERROR ->
-            "This app's package name and signing certificate are not registered in Google " +
-                "Cloud. Create an Android OAuth client for package 'com.ironlog.app' with this " +
-                "build's SHA-1 fingerprint (see README section 3)."
+        CommonStatusCodes.DEVELOPER_ERROR -> {
+            // Spell out the exact pair Google matches on, so the user can paste it straight
+            // into Google Cloud Console instead of digging through the README.
+            val sha1 = signingCertificateSha1()
+            val base = "This app's package name and signing certificate are not registered in " +
+                "Google Cloud. Create an Android OAuth client with:"
+            if (sha1 == null) {
+                "$base package name '${appPackageName()}' and this build's SHA-1 fingerprint " +
+                    "(see README section 3)."
+            } else {
+                "$base package name '${appPackageName()}' and SHA-1 $sha1 (see README section 3)."
+            }
+        }
 
         CommonStatusCodes.NETWORK_ERROR ->
             "Check your internet connection and try again."

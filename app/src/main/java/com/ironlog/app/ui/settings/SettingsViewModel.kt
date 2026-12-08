@@ -15,6 +15,7 @@ import com.ironlog.app.sync.ConflictPayload
 import com.ironlog.app.sync.ConflictVersion
 import com.ironlog.app.sync.SyncJson
 import com.ironlog.app.sync.SyncState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,7 +40,10 @@ data class SettingsUiState(
     val conflicts: List<ConflictView> = emptyList(),
     val simulatedDrive: Boolean = false,
     val message: String? = null,
-    val deviceId: String = ""
+    val deviceId: String = "",
+    /** Package name and signing fingerprint Google Cloud matches an OAuth client against. */
+    val packageName: String = "",
+    val signingSha1: String? = null
 )
 
 class SettingsViewModel(
@@ -59,6 +63,14 @@ class SettingsViewModel(
             repository.observeUnresolvedConflicts().collect { conflicts ->
                 _state.value = _state.value.copy(conflicts = conflicts.map { toView(it) })
             }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            // Reading the signature is a package-manager call; keep it off the main thread.
+            val sha1 = container.accountManager.signingCertificateSha1()
+            _state.value = _state.value.copy(
+                packageName = container.accountManager.appPackageName(),
+                signingSha1 = sha1
+            )
         }
         refreshStatus()
     }
