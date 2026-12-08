@@ -102,21 +102,39 @@ class GoogleDriveBackend(
 
     private suspend fun getMeta(token: String, fileId: String): FileMeta? =
         withContext(Dispatchers.IO) {
+            val conn = try {
+                // Drive API v3 removed `etag` from the File resource, so selecting it in
+                // `fields` is rejected with 400 "Invalid field selection etag". The ETag is an
+                // HTTP response header, not a body field, so it must not be requested here.
+                openConnection(token, "GET", "$BASE/files/$fileId?fields=id,name")
+            } catch (e: Exception) {
+                throw DriveUnavailableException(
+                    "Could not read the sync file metadata: ${SyncDiagnostics.describe(e)}",
+                    e
+                )
+            }
             try {
-                val url = "$BASE/files/$fileId?fields=id,name,etag"
-                val conn = openConnection(token, "GET", url)
                 val etag = conn.getHeaderField("ETag")
                 val code = conn.responseCode
-                if (code == HttpURLConnection.HTTP_NOT_FOUND) {
-                    conn.disconnect()
-                    null
-                } else {
-                    drain(conn)
-                    conn.disconnect()
-                    if (code in 200..299) FileMeta(fileId, etag) else null
+                when {
+                    code == HttpURLConnection.HTTP_NOT_FOUND -> null
+                    code in 200..299 -> {
+                        drain(conn)
+                        FileMeta(fileId, etag)
+                    }
+                    // A rejected request must be visible. Returning null here used to hide a
+                    // 400 and silently drop the ETag, which disabled If-Match concurrency.
+                    else -> throw DriveUnavailableException(
+                        "Drive metadata request failed ($code): ${readError(conn)}"
+                    )
                 }
             } catch (e: IOException) {
-                null
+                throw DriveUnavailableException(
+                    "Could not read the sync file metadata: ${SyncDiagnostics.describe(e)}",
+                    e
+                )
+            } finally {
+                conn.disconnect()
             }
         }
 
@@ -172,7 +190,10 @@ class GoogleDriveBackend(
                         return@withContext getMeta(token, id)?.etag ?: "created"
                     }
 
-                    val url = "$UPLOAD/files/${meta.id}?uploadType=media&fields=id,etag"
+                    // `etag` must not appear in `fields`: Drive API v3 dropped it from the File
+                    // resource and rejects the request with 400. The new ETag is read from the
+                    // response header below.
+                    val url = "$UPLOAD/files/${meta.id}?uploadType=media&fields=id"
                     val conn = openConnection(token, "PATCH", url)
                     try {
                         expectedVersion?.let { conn.setRequestProperty("If-Match", it) }
