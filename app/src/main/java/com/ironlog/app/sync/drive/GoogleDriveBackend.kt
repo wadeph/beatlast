@@ -9,6 +9,7 @@ import com.ironlog.app.sync.DriveNotAuthorizedException
 import com.ironlog.app.sync.DriveUnavailableException
 import com.ironlog.app.sync.DriveVersionConflictException
 import com.ironlog.app.sync.SyncDocument
+import com.ironlog.app.sync.SyncDiagnostics
 import com.ironlog.app.sync.SyncJson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -50,8 +51,10 @@ class GoogleDriveBackend(
         try {
             GoogleAuthUtil.getToken(context, account, SCOPE_APPDATA)
         } catch (e: Exception) {
+            // Name the exception type as well as its message: GoogleAuthUtil failures are
+            // often a bare type with a null message, which leaves nothing to diagnose.
             throw DriveNotAuthorizedException(
-                "Google account needs to be reconnected: ${e.message}",
+                "Google account needs to be reconnected: ${SyncDiagnostics.describe(e)}",
                 e
             )
         }
@@ -83,7 +86,11 @@ class GoogleDriveBackend(
             URLEncoder.encode("files(id,name)", "UTF-8") +
             "&q=" + URLEncoder.encode(query, "UTF-8")
         val body = request(token, "GET", url)
-        val json = SyncJson.json.parseToJsonElement(body) as kotlinx.serialization.json.JsonObject
+        // An unchecked cast here used to throw a bare ClassCastException with no context.
+        val json = SyncJson.json.parseToJsonElement(body) as? kotlinx.serialization.json.JsonObject
+            ?: throw DriveUnavailableException(
+                "Drive returned an unexpected file list: ${body.take(200)}"
+            )
         val files = json["files"] as? kotlinx.serialization.json.JsonArray ?: return@withContext null
         val first = files.firstOrNull() as? kotlinx.serialization.json.JsonObject ?: return@withContext null
         val id = (first["id"] as? kotlinx.serialization.json.JsonPrimitive)?.content
@@ -121,7 +128,15 @@ class GoogleDriveBackend(
                 val meta = findFile(token) ?: return DriveBackend.Snapshot(null, null)
                 val body = request(token, "GET", "$BASE/files/${meta.id}?alt=media")
                 if (body.isBlank()) return DriveBackend.Snapshot(null, meta.etag)
-                val document = SyncJson.json.decodeFromString(SyncDocument.serializer(), body)
+                val document = try {
+                    SyncJson.json.decodeFromString(SyncDocument.serializer(), body)
+                } catch (e: Exception) {
+                    // A corrupt or foreign file must not crash sync with a bare parse error.
+                    throw DriveUnavailableException(
+                        "The sync file in Drive could not be read: ${SyncDiagnostics.describe(e)}",
+                        e
+                    )
+                }
                 return DriveBackend.Snapshot(document, meta.etag)
             } catch (e: DriveNotAuthorizedException) {
                 if (retried) throw e
@@ -239,19 +254,33 @@ class GoogleDriveBackend(
 
     private suspend fun request(token: String, method: String, url: String): String =
         withContext(Dispatchers.IO) {
-            val conn = openConnection(token, method, url)
-            val code = conn.responseCode
-            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
-                conn.disconnect()
-                throw DriveNotAuthorizedException("Drive rejected the access token")
+            val conn = try {
+                openConnection(token, method, url)
+            } catch (e: Exception) {
+                // DNS, TLS and malformed-URL failures surface here. Without this they reached
+                // the UI as a bare exception type with a null message.
+                throw DriveUnavailableException(
+                    "Could not reach Google Drive: ${SyncDiagnostics.describe(e)}",
+                    e
+                )
             }
-            if (code !in 200..299) {
-                val error = readError(conn)
+            try {
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                    throw DriveNotAuthorizedException("Drive rejected the access token")
+                }
+                if (code !in 200..299) {
+                    val error = readError(conn)
+                    throw DriveUnavailableException("Drive request failed ($code): $error")
+                }
+                drain(conn)
+            } catch (e: IOException) {
+                throw DriveUnavailableException(
+                    "Drive request failed: ${SyncDiagnostics.describe(e)}",
+                    e
+                )
+            } finally {
                 conn.disconnect()
-                throw DriveUnavailableException("Drive request failed ($code): $error")
             }
-            val body = drain(conn)
-            conn.disconnect()
-            body
         }
 }

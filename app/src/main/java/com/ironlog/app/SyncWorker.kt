@@ -1,10 +1,12 @@
 package com.ironlog.app
 
 import android.content.Context
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.ironlog.app.sync.DriveNotAuthorizedException
 import com.ironlog.app.sync.DriveUnavailableException
+import com.ironlog.app.sync.SyncDiagnostics
 import com.ironlog.app.sync.SyncState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -59,23 +61,33 @@ class SyncWorker(
             repository.savePrefsRaw(
                 prefs.copy(
                     lastSyncStatus = SyncState.NEEDS_RECONNECT.name,
-                    lastSyncMessage = "Reconnect your Google account to resume syncing."
+                    lastSyncMessage = "Reconnect your Google account to resume syncing. " +
+                        SyncDiagnostics.describe(e)
                 )
             )
             Result.retry()
         } catch (e: DriveUnavailableException) {
+            val detail = SyncDiagnostics.describe(e)
+            Log.w(TAG, "Drive unavailable: $detail", e)
             repository.savePrefsRaw(
                 prefs.copy(
                     lastSyncStatus = SyncState.ERROR.name,
-                    lastSyncMessage = e.message ?: "Drive is unavailable."
+                    lastSyncMessage = detail
                 )
             )
             Result.retry()
         } catch (e: Exception) {
+            // A cancelled worker is not a sync failure; let WorkManager handle it.
+            if (SyncDiagnostics.isCancellation(e)) throw e
+
+            // Keep the exception type and cause chain: several real failures carry a null
+            // message, and a bare "Sync failed." gives the user nothing to act on.
+            val detail = SyncDiagnostics.describe(e)
+            Log.w(TAG, "Sync failed: $detail", e)
             repository.savePrefsRaw(
                 prefs.copy(
                     lastSyncStatus = SyncState.ERROR.name,
-                    lastSyncMessage = e.message ?: "Sync failed."
+                    lastSyncMessage = detail
                 )
             )
             Result.retry()
@@ -84,5 +96,6 @@ class SyncWorker(
 
     companion object {
         const val UNIQUE_NOW = "ironlog-sync-now"
+        private const val TAG = "IronLogSync"
     }
 }

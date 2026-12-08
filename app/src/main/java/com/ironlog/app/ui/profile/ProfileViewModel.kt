@@ -3,6 +3,7 @@ package com.ironlog.app.ui.profile
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import android.util.Log
 import com.ironlog.app.AppContainer
 import com.ironlog.app.SignInResult
 import com.ironlog.app.SyncScheduler
@@ -16,6 +17,7 @@ import com.ironlog.app.domain.WeightUnit
 import com.ironlog.app.sync.ConflictPayload
 import com.ironlog.app.sync.ConflictVersion
 import com.ironlog.app.sync.DriveNotAuthorizedException
+import com.ironlog.app.sync.SyncDiagnostics
 import com.ironlog.app.sync.SyncJson
 import com.ironlog.app.sync.SyncState
 import kotlinx.coroutines.Dispatchers
@@ -272,19 +274,26 @@ class ProfileViewModel(
                 coordinator.recordResult(state, message)
                 _state.value = _state.value.copy(message = message)
             } catch (e: Exception) {
+                // A cancelled coroutine is not a sync failure; let it propagate.
+                if (SyncDiagnostics.isCancellation(e)) throw e
+
                 val state = if (e is DriveNotAuthorizedException) {
                     SyncState.NEEDS_RECONNECT
                 } else {
                     SyncState.ERROR
                 }
+                // Keep the exception type and cause chain. Several real failures carry a null
+                // message, and "Sync failed." on its own tells the user nothing.
+                val detail = SyncDiagnostics.describe(e)
+                Log.w(SYNC_TAG, "Sync failed: $detail", e)
                 val prefs = repository.prefs()
                 repository.savePrefsRaw(
                     prefs.copy(
                         lastSyncStatus = state.name,
-                        lastSyncMessage = e.message ?: "Sync failed."
+                        lastSyncMessage = detail
                     )
                 )
-                _state.value = _state.value.copy(message = e.message)
+                _state.value = _state.value.copy(message = detail)
             }
             refreshStatus()
             // A pull can bring history from another device, so the totals may have changed.
@@ -326,6 +335,8 @@ class ProfileViewModel(
     }
 
     companion object {
+        private const val SYNC_TAG = "IronLogSync"
+
         fun factory(
             repository: WorkoutRepository,
             container: AppContainer,
