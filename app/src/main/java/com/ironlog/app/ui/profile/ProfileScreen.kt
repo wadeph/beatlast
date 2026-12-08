@@ -1,8 +1,10 @@
-package com.ironlog.app.ui.settings
+package com.ironlog.app.ui.profile
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,8 +14,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
@@ -22,7 +26,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,7 +38,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.ironlog.app.SignInResult
 import com.ironlog.app.domain.Units
 import com.ironlog.app.domain.WeightUnit
 import com.ironlog.app.sync.ConflictVersion
@@ -46,12 +51,18 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * The **Me** tab: training profile first, then every setting.
+ *
+ * Settings used to sit behind a top-bar gear. Moving them here puts account, sync and units
+ * next to the numbers they describe, and frees the top bar.
+ */
 @Composable
-fun SettingsScreen(
-    state: SettingsUiState,
+fun ProfileScreen(
+    state: ProfileUiState,
     signInIntentProvider: () -> android.content.Intent,
-    signInResultOf: (android.content.Intent?) -> com.ironlog.app.SignInResult,
-    onSignInResult: (com.ironlog.app.SignInResult) -> Unit,
+    signInResultOf: (android.content.Intent?) -> SignInResult,
+    onSignInResult: (SignInResult) -> Unit,
     onUnitChange: (WeightUnit) -> Unit,
     onProgressionCueChange: (Boolean) -> Unit,
     onSyncEnabledChange: (Boolean) -> Unit,
@@ -68,6 +79,7 @@ fun SettingsScreen(
     val clipboard = LocalClipboardManager.current
     var pendingExport by remember { mutableStateOf<String?>(null) }
     val formatter = remember { SimpleDateFormat("d MMM yyyy HH:mm", Locale.getDefault()) }
+
     val signInLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -107,18 +119,15 @@ fun SettingsScreen(
         }
     }
 
-    LaunchedEffect(state.message) {
-        if (state.message != null) {
-            // Message is displayed inline; cleared once shown.
-        }
-    }
-
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item { Text("Settings", style = MaterialTheme.typography.titleLarge) }
+        // ---------------------------------------------------------- profile
+        item { ProfileHeader(state = state, formatter = formatter) }
+
+        item { TrainingTotals(state = state) }
 
         // ---------------------------------------------------------- units
         item {
@@ -299,9 +308,7 @@ fun SettingsScreen(
                                 modifier = Modifier.testTag("oauth-sha1")
                             )
                             TextButton(
-                                onClick = {
-                                    clipboard.setText(AnnotatedString(sha1))
-                                },
+                                onClick = { clipboard.setText(AnnotatedString(sha1)) },
                                 modifier = Modifier.heightIn(min = 44.dp)
                             ) { Text("Copy SHA-1") }
                         }
@@ -411,6 +418,167 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ProfileHeader(
+    state: ProfileUiState,
+    formatter: SimpleDateFormat
+) {
+    // Without a connected account the profile is local; say so rather than implying a login.
+    val email = state.accountEmail
+    val initial = (email?.firstOrNull() ?: 'L').uppercaseChar()
+
+    Card(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = initial.toString(),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+
+            Spacer(Modifier.size(14.dp))
+
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = email ?: "Local profile",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.testTag("profile-identity")
+                )
+                Text(
+                    text = if (email == null) {
+                        "Training data stays on this device until you connect Google Drive."
+                    } else {
+                        "Synced with Google Drive"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                val last = state.summary.lastWorkoutAt
+                if (last != null) {
+                    Text(
+                        text = "Last workout ${formatter.format(Date(last))}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrainingTotals(state: ProfileUiState) {
+    val summary = state.summary
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp)) {
+            Text("Training totals", style = MaterialTheme.typography.titleMedium)
+            if (!state.summaryLoaded) {
+                Text(
+                    "Loading…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                return@Column
+            }
+            if (!summary.hasTraining) {
+                Text(
+                    "No finished workouts yet. Start a routine and these totals fill in.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("profile-empty")
+                )
+                return@Column
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatTile(
+                    value = summary.finishedWorkouts.toString(),
+                    label = "workouts",
+                    modifier = Modifier.weight(1f)
+                )
+                StatTile(
+                    value = summary.trainingDays.toString(),
+                    label = "days",
+                    modifier = Modifier.weight(1f)
+                )
+                StatTile(
+                    value = summary.workingSets.toString(),
+                    label = "working sets",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatTile(
+                    value = summary.exercisesTrained.toString(),
+                    label = "exercises",
+                    modifier = Modifier.weight(1f)
+                )
+                StatTile(
+                    value = Units.formatWeightValue(summary.totalVolumeKg, state.unit),
+                    label = "volume (${state.unit.label})",
+                    modifier = Modifier.weight(1f)
+                )
+                StatTile(
+                    value = summary.topMuscle?.label ?: "—",
+                    label = "top muscle",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Counts working sets only. Warm-ups, unfinished sets and skipped exercises are " +
+                    "left out.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun StatTile(value: String, label: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .background(
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                MaterialTheme.shapes.medium
+            )
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
     }
 }
 

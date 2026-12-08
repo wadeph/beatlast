@@ -1,18 +1,21 @@
-package com.ironlog.app.ui.settings
+package com.ironlog.app.ui.profile
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.ironlog.app.AppContainer
+import com.ironlog.app.SignInResult
 import com.ironlog.app.SyncScheduler
 import com.ironlog.app.data.BackupFile
 import com.ironlog.app.data.WorkoutRepository
 import com.ironlog.app.data.db.ConflictEntity
 import com.ironlog.app.data.db.PrefsEntity
+import com.ironlog.app.domain.ProfileSummary
 import com.ironlog.app.domain.Units
 import com.ironlog.app.domain.WeightUnit
 import com.ironlog.app.sync.ConflictPayload
 import com.ironlog.app.sync.ConflictVersion
+import com.ironlog.app.sync.DriveNotAuthorizedException
 import com.ironlog.app.sync.SyncJson
 import com.ironlog.app.sync.SyncState
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +32,7 @@ data class ConflictView(
     val description: String
 )
 
-data class SettingsUiState(
+data class ProfileUiState(
     val prefs: PrefsEntity = PrefsEntity(),
     val unit: WeightUnit = WeightUnit.KG,
     val accountEmail: String? = null,
@@ -43,17 +46,23 @@ data class SettingsUiState(
     val deviceId: String = "",
     /** Package name and signing fingerprint Google Cloud matches an OAuth client against. */
     val packageName: String = "",
-    val signingSha1: String? = null
+    val signingSha1: String? = null,
+    val summary: ProfileSummary = ProfileSummary.EMPTY,
+    val summaryLoaded: Boolean = false
 )
 
-class SettingsViewModel(
+/**
+ * Backs the **Me** tab: the training profile at the top, then every setting that used to live
+ * behind the top-bar gear.
+ */
+class ProfileViewModel(
     private val repository: WorkoutRepository,
     private val container: AppContainer,
     private val requestBackgroundSync: () -> Unit
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(SettingsUiState(deviceId = container.deviceId))
-    val state: StateFlow<SettingsUiState> = _state.asStateFlow()
+    private val _state = MutableStateFlow(ProfileUiState(deviceId = container.deviceId))
+    val state: StateFlow<ProfileUiState> = _state.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -72,7 +81,17 @@ class SettingsViewModel(
                 signingSha1 = sha1
             )
         }
+        refreshSummary()
         refreshStatus()
+    }
+
+    /** Recomputes the lifetime totals. Called on entry and after a sync pulls history. */
+    fun refreshSummary() {
+        viewModelScope.launch {
+            val summary = runCatching { repository.profileSummary() }
+                .getOrDefault(ProfileSummary.EMPTY)
+            _state.value = _state.value.copy(summary = summary, summaryLoaded = true)
+        }
     }
 
     private fun applyPrefs(prefs: PrefsEntity) {
@@ -163,14 +182,14 @@ class SettingsViewModel(
     /**
      * Applies the outcome of the Google sign-in activity.
      *
-     * A failure must never be recorded as a successful connection, otherwise Settings claims
+     * A failure must never be recorded as a successful connection, otherwise the profile claims
      * to be connected while no account is actually usable.
      */
-    fun onSignInResult(result: com.ironlog.app.SignInResult) {
+    fun onSignInResult(result: SignInResult) {
         viewModelScope.launch {
             val prefs = repository.prefs()
             when (result) {
-                is com.ironlog.app.SignInResult.Connected -> {
+                is SignInResult.Connected -> {
                     repository.savePrefsRaw(
                         prefs.copy(
                             syncEnabled = true,
@@ -184,13 +203,13 @@ class SettingsViewModel(
                     requestBackgroundSync()
                 }
 
-                is com.ironlog.app.SignInResult.Cancelled -> {
+                is SignInResult.Cancelled -> {
                     _state.value = _state.value.copy(
                         message = "Sign-in cancelled. No account was connected."
                     )
                 }
 
-                is com.ironlog.app.SignInResult.Failed -> {
+                is SignInResult.Failed -> {
                     repository.savePrefsRaw(
                         prefs.copy(
                             accountEmail = null,
@@ -253,7 +272,7 @@ class SettingsViewModel(
                 coordinator.recordResult(state, message)
                 _state.value = _state.value.copy(message = message)
             } catch (e: Exception) {
-                val state = if (e is com.ironlog.app.sync.DriveNotAuthorizedException) {
+                val state = if (e is DriveNotAuthorizedException) {
                     SyncState.NEEDS_RECONNECT
                 } else {
                     SyncState.ERROR
@@ -268,6 +287,8 @@ class SettingsViewModel(
                 _state.value = _state.value.copy(message = e.message)
             }
             refreshStatus()
+            // A pull can bring history from another device, so the totals may have changed.
+            refreshSummary()
         }
     }
 
@@ -296,6 +317,7 @@ class SettingsViewModel(
                 )
             )
             refreshStatus()
+            refreshSummary()
         }
     }
 
@@ -311,7 +333,7 @@ class SettingsViewModel(
         ) = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                SettingsViewModel(repository, container, requestBackgroundSync) as T
+                ProfileViewModel(repository, container, requestBackgroundSync) as T
         }
     }
 }

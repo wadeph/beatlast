@@ -9,11 +9,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FitnessCenter
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.ShowChart
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -21,7 +20,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,11 +32,11 @@ import com.ironlog.app.data.BackupFile
 import com.ironlog.app.sync.SyncJson
 import com.ironlog.app.ui.progress.ProgressScreen
 import com.ironlog.app.ui.progress.ProgressViewModel
+import com.ironlog.app.ui.profile.ProfileScreen
+import com.ironlog.app.ui.profile.ProfileViewModel
 import com.ironlog.app.ui.routines.RoutineDetailScreen
 import com.ironlog.app.ui.routines.RoutinesListScreen
 import com.ironlog.app.ui.routines.RoutinesViewModel
-import com.ironlog.app.ui.settings.SettingsScreen
-import com.ironlog.app.ui.settings.SettingsViewModel
 import com.ironlog.app.ui.theme.IronLogTheme
 import com.ironlog.app.ui.train.TrainScreen
 import com.ironlog.app.ui.train.TrainViewModel
@@ -48,7 +46,8 @@ import com.ironlog.app.ui.workout.WorkoutViewModel
 enum class Tab(val label: String) {
     TRAIN("Train"),
     ROUTINES("Routines"),
-    PROGRESS("Progress")
+    PROGRESS("Progress"),
+    ME("Me")
 }
 
 class MainActivity : ComponentActivity() {
@@ -71,7 +70,6 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
     var tab by remember { mutableStateOf(Tab.TRAIN) }
     var activeSessionId by remember { mutableStateOf<String?>(null) }
     var openRoutineId by remember { mutableStateOf<String?>(null) }
-    var showSettings by remember { mutableStateOf(false) }
 
     val repository = container.repository
 
@@ -80,8 +78,8 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
         viewModel(factory = RoutinesViewModel.factory(repository))
     val progressViewModel: ProgressViewModel =
         viewModel(factory = ProgressViewModel.factory(repository))
-    val settingsViewModel: SettingsViewModel = viewModel(
-        factory = SettingsViewModel.factory(repository, container) {
+    val profileViewModel: ProfileViewModel = viewModel(
+        factory = ProfileViewModel.factory(repository, container) {
             SyncScheduler.syncNow(appContext)
         }
     )
@@ -89,7 +87,7 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
     val trainState by trainViewModel.state.collectAsStateWithLifecycle()
     val routinesState by routinesViewModel.state.collectAsStateWithLifecycle()
     val progressState by progressViewModel.state.collectAsStateWithLifecycle()
-    val settingsState by settingsViewModel.state.collectAsStateWithLifecycle()
+    val profileState by profileViewModel.state.collectAsStateWithLifecycle()
 
     // A workout in progress takes over the whole screen.
     val sessionId = activeSessionId ?: trainState.inProgress?.id
@@ -134,27 +132,17 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("IronLog") },
-                actions = {
-                    IconButton(
-                        onClick = { showSettings = !showSettings },
-                        modifier = Modifier.testTag("settings-button")
-                    ) {
-                        Icon(Icons.Default.Settings, contentDescription = "Settings")
-                    }
-                }
-            )
+            TopAppBar(title = { Text("IronLog") })
         },
         bottomBar = {
             NavigationBar {
                 Tab.entries.forEach { entry ->
                     NavigationBarItem(
-                        selected = tab == entry && !showSettings,
+                        selected = tab == entry,
                         onClick = {
                             tab = entry
-                            showSettings = false
                             openRoutineId = null
+                            if (entry == Tab.ME) profileViewModel.refreshSummary()
                         },
                         icon = {
                             Icon(
@@ -162,6 +150,7 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
                                     Tab.TRAIN -> Icons.Default.FitnessCenter
                                     Tab.ROUTINES -> Icons.Default.List
                                     Tab.PROGRESS -> Icons.Default.ShowChart
+                                    Tab.ME -> Icons.Default.Person
                                 },
                                 contentDescription = entry.label
                             )
@@ -175,26 +164,26 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             when {
-                showSettings -> SettingsScreen(
-                    state = settingsState,
+                tab == Tab.ME -> ProfileScreen(
+                    state = profileState,
                     signInIntentProvider = { container.accountManager.signInIntent() },
                     signInResultOf = { container.accountManager.handleSignInResult(it) },
-                    onUnitChange = settingsViewModel::setUnit,
-                    onProgressionCueChange = settingsViewModel::setProgressionCue,
-                    onSyncEnabledChange = settingsViewModel::setSyncEnabled,
-                    onSignInResult = settingsViewModel::onSignInResult,
-                    onAccountDisconnected = settingsViewModel::onAccountDisconnected,
-                    onSyncNow = settingsViewModel::syncNow,
-                    onResolveConflict = settingsViewModel::resolveConflict,
-                    onSimulatedDriveChange = settingsViewModel::setSimulatedDrive,
+                    onSignInResult = profileViewModel::onSignInResult,
+                    onUnitChange = profileViewModel::setUnit,
+                    onProgressionCueChange = profileViewModel::setProgressionCue,
+                    onSyncEnabledChange = profileViewModel::setSyncEnabled,
+                    onAccountDisconnected = profileViewModel::onAccountDisconnected,
+                    onSyncNow = profileViewModel::syncNow,
+                    onResolveConflict = profileViewModel::resolveConflict,
+                    onSimulatedDriveChange = profileViewModel::setSimulatedDrive,
                     exportBackupJson = {
                         SyncJson.json.encodeToString(
                             BackupFile.serializer(),
                             repository.exportBackup()
                         )
                     },
-                    onImport = settingsViewModel::importBackupJson,
-                    onMessageShown = settingsViewModel::clearMessage
+                    onImport = profileViewModel::importBackupJson,
+                    onMessageShown = profileViewModel::clearMessage
                 )
 
                 tab == Tab.TRAIN -> TrainScreen(
@@ -206,7 +195,7 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
                     onStartEmpty = {
                         trainViewModel.startEmpty { activeSessionId = it }
                     },
-                    onOpenSettings = { showSettings = true }
+                    onOpenSettings = { tab = Tab.ME }
                 )
 
                 tab == Tab.ROUTINES -> {

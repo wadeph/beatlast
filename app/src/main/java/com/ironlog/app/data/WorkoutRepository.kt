@@ -14,6 +14,7 @@ import com.ironlog.app.data.seed.SeedData
 import com.ironlog.app.domain.ExerciseSessionSnapshot
 import com.ironlog.app.domain.MuscleGroup
 import com.ironlog.app.domain.PreviousResults
+import com.ironlog.app.domain.ProfileSummary
 import com.ironlog.app.domain.ProgressionCue
 import com.ironlog.app.domain.Progression
 import com.ironlog.app.domain.SetSnapshot
@@ -794,6 +795,23 @@ class WorkoutRepository(
             sessionStartedAt = last.sessionStartedAt,
             warmups = completed.filter { it.type == SetType.WARMUP },
             working = completed.filter { it.type == SetType.WORKING }
+        )
+    }
+
+    // ---------------------------------------------------------------- profile
+
+    /**
+     * Lifetime training totals for the profile page.
+     *
+     * Built from finished sessions only, so an abandoned in-progress workout never inflates
+     * the numbers. In-progress sessions are reported separately via [observeInProgressSession].
+     */
+    suspend fun profileSummary(): ProfileSummary {
+        val finishedIds = sessionDao.getFinished().map { it.id }.toSet()
+        if (finishedIds.isEmpty()) return ProfileSummary.EMPTY
+        return ProfileSummary.from(
+            snapshots = exerciseHistory(),
+            distinctSessionIds = finishedIds
         )
     }
 

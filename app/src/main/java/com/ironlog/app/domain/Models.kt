@@ -1,5 +1,8 @@
 package com.ironlog.app.domain
 
+import java.time.Instant
+import java.time.ZoneId
+
 enum class MuscleGroup(val label: String) {
     CHEST("Chest"),
     BACK("Back"),
@@ -65,5 +68,80 @@ data class PreviousResults(
     fun forRow(type: SetType, indexWithinType: Int): SetSnapshot? = when (type) {
         SetType.WARMUP -> warmups.getOrNull(indexWithinType)
         SetType.WORKING -> working.getOrNull(indexWithinType)
+    }
+}
+
+/**
+ * Lifetime training totals for the profile page.
+ *
+ * Derived entirely from finished sessions, so it never needs its own storage. Working-set
+ * counts follow the same rule as the Progress tab: warm-ups, incomplete sets and skipped
+ * exercises do not count.
+ */
+data class ProfileSummary(
+    val finishedWorkouts: Int,
+    val trainingDays: Int,
+    val workingSets: Int,
+    val exercisesTrained: Int,
+    val totalVolumeKg: Double,
+    val lastWorkoutAt: Long?,
+    val firstWorkoutAt: Long?,
+    val topMuscle: MuscleGroup?
+) {
+    val hasTraining: Boolean get() = finishedWorkouts > 0
+
+    companion object {
+        val EMPTY = ProfileSummary(
+            finishedWorkouts = 0,
+            trainingDays = 0,
+            workingSets = 0,
+            exercisesTrained = 0,
+            totalVolumeKg = 0.0,
+            lastWorkoutAt = null,
+            firstWorkoutAt = null,
+            topMuscle = null
+        )
+
+        /**
+         * Builds the summary from finished-session snapshots.
+         *
+         * [distinctSessionIds] must be the ids of finished sessions only, because a snapshot
+         * list can hold several exercises from the same workout.
+         */
+        fun from(
+            snapshots: List<ExerciseSessionSnapshot>,
+            distinctSessionIds: Set<String>,
+            zone: ZoneId = ZoneId.systemDefault()
+        ): ProfileSummary {
+            val counted = snapshots.filter { !it.skipped }
+            val working = counted.flatMap { it.workingSets }
+
+            val days = distinctSessionIds.mapNotNull { id ->
+                snapshots.firstOrNull { it.sessionId == id }?.sessionStartedAt
+            }.map { Instant.ofEpochMilli(it).atZone(zone).toLocalDate() }.distinct()
+
+            val byMuscle = counted
+                .groupBy { it.muscle }
+                .mapValues { (_, list) -> list.sumOf { it.workingSets.size } }
+                .filterValues { it > 0 }
+            val topMuscle = byMuscle.maxByOrNull { it.value }?.key
+
+            val timestamps = distinctSessionIds.mapNotNull { id ->
+                snapshots.firstOrNull { it.sessionId == id }?.sessionStartedAt
+            }
+
+            return ProfileSummary(
+                finishedWorkouts = distinctSessionIds.size,
+                trainingDays = days.size,
+                workingSets = working.size,
+                exercisesTrained = counted.filter { it.workingSets.isNotEmpty() }
+                    .map { it.exerciseId }.distinct().size,
+                // Bodyweight sets carry 0 kg, so they add reps but no tonnage.
+                totalVolumeKg = working.sumOf { it.weightKg * it.reps },
+                lastWorkoutAt = timestamps.maxOrNull(),
+                firstWorkoutAt = timestamps.minOrNull(),
+                topMuscle = topMuscle
+            )
+        }
     }
 }
