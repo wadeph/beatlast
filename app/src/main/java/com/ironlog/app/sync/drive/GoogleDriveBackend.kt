@@ -120,14 +120,14 @@ class GoogleDriveBackend(
             }
         }
 
-    override suspend fun read(): DriveBackend.Snapshot {
+    override suspend fun read(): DriveBackend.Snapshot = withContext(Dispatchers.IO) {
         var token = token()
         var retried = false
         while (true) {
             try {
-                val meta = findFile(token) ?: return DriveBackend.Snapshot(null, null)
+                val meta = findFile(token) ?: return@withContext DriveBackend.Snapshot(null, null)
                 val body = request(token, "GET", "$BASE/files/${meta.id}?alt=media")
-                if (body.isBlank()) return DriveBackend.Snapshot(null, meta.etag)
+                if (body.isBlank()) return@withContext DriveBackend.Snapshot(null, meta.etag)
                 val document = try {
                     SyncJson.json.decodeFromString(SyncDocument.serializer(), body)
                 } catch (e: Exception) {
@@ -137,7 +137,7 @@ class GoogleDriveBackend(
                         e
                     )
                 }
-                return DriveBackend.Snapshot(document, meta.etag)
+                return@withContext DriveBackend.Snapshot(document, meta.etag)
             } catch (e: DriveNotAuthorizedException) {
                 if (retried) throw e
                 invalidateToken()
@@ -145,59 +145,73 @@ class GoogleDriveBackend(
                 retried = true
             }
         }
+        @Suppress("UNREACHABLE_CODE")
+        error("unreachable")
     }
 
-    override suspend fun write(document: SyncDocument, expectedVersion: String?): String {
-        val json = SyncJson.json.encodeToString(SyncDocument.serializer(), document)
-        var token = token()
-        var retried = false
-        while (true) {
-            try {
-                val meta = findFile(token)
-                if (meta == null) {
-                    // Create. expectedVersion must be null for a create to be valid.
-                    if (expectedVersion != null) {
-                        throw DriveVersionConflictException(expectedVersion, null)
+    override suspend fun write(document: SyncDocument, expectedVersion: String?): String =
+        // The whole body must run off the caller's thread. The update branch below opens its
+        // own connection and previously ran on whatever dispatcher called it: a manual
+        // "Sync now" comes from the main thread, which threw NetworkOnMainThreadException.
+        // Creating the file for the first time worked because createFile() had its own
+        // withContext(Dispatchers.IO).
+        withContext(Dispatchers.IO) {
+            val json = SyncJson.json.encodeToString(SyncDocument.serializer(), document)
+            var token = token()
+            var retried = false
+            while (true) {
+                try {
+                    val meta = findFile(token)
+                    if (meta == null) {
+                        // Create. expectedVersion must be null for a create to be valid.
+                        if (expectedVersion != null) {
+                            throw DriveVersionConflictException(expectedVersion, null)
+                        }
+                        val id = createFile(token, json)
+                        cachedFileId = id
+                        return@withContext getMeta(token, id)?.etag ?: "created"
                     }
-                    val id = createFile(token, json)
-                    cachedFileId = id
-                    return getMeta(token, id)?.etag ?: "created"
-                }
 
-                val url = "$UPLOAD/files/${meta.id}?uploadType=media&fields=id,etag"
-                val conn = openConnection(token, "PATCH", url)
-                expectedVersion?.let { conn.setRequestProperty("If-Match", it) }
-                conn.doOutput = true
-                conn.setFixedLengthStreamingMode(json.toByteArray(Charsets.UTF_8).size)
-                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                conn.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                    val url = "$UPLOAD/files/${meta.id}?uploadType=media&fields=id,etag"
+                    val conn = openConnection(token, "PATCH", url)
+                    try {
+                        expectedVersion?.let { conn.setRequestProperty("If-Match", it) }
+                        conn.doOutput = true
+                        conn.setFixedLengthStreamingMode(json.toByteArray(Charsets.UTF_8).size)
+                        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                        conn.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
 
-                val code = conn.responseCode
-                val etag = conn.getHeaderField("ETag")
-                if (code == HttpURLConnection.HTTP_PRECON_FAILED) {
-                    conn.disconnect()
-                    throw DriveVersionConflictException(expectedVersion, etag)
+                        val code = conn.responseCode
+                        val etag = conn.getHeaderField("ETag")
+                        if (code == HttpURLConnection.HTTP_PRECON_FAILED) {
+                            throw DriveVersionConflictException(expectedVersion, etag)
+                        }
+                        if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                            throw DriveNotAuthorizedException("Drive rejected the access token")
+                        }
+                        if (code !in 200..299) {
+                            throw DriveUnavailableException("Drive write failed ($code): ${readError(conn)}")
+                        }
+                        drain(conn)
+                        return@withContext etag ?: "updated"
+                    } catch (e: IOException) {
+                        throw DriveUnavailableException(
+                            "Drive write failed: ${SyncDiagnostics.describe(e)}",
+                            e
+                        )
+                    } finally {
+                        conn.disconnect()
+                    }
+                } catch (e: DriveNotAuthorizedException) {
+                    if (retried) throw e
+                    invalidateToken()
+                    token = token()
+                    retried = true
                 }
-                if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
-                    conn.disconnect()
-                    throw DriveNotAuthorizedException("Drive rejected the access token")
-                }
-                if (code !in 200..299) {
-                    val error = readError(conn)
-                    conn.disconnect()
-                    throw DriveUnavailableException("Drive write failed ($code): $error")
-                }
-                drain(conn)
-                conn.disconnect()
-                return etag ?: "updated"
-            } catch (e: DriveNotAuthorizedException) {
-                if (retried) throw e
-                invalidateToken()
-                token = token()
-                retried = true
             }
+            @Suppress("UNREACHABLE_CODE")
+            error("unreachable")
         }
-    }
 
     private suspend fun createFile(token: String, json: String): String = withContext(Dispatchers.IO) {
         val boundary = "ironlog${System.currentTimeMillis()}"

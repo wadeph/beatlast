@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ConflictView(
     val entity: ConflictEntity,
@@ -263,8 +264,10 @@ class ProfileViewModel(
                 return@launch
             }
             try {
-                val outcome = coordinator.syncOnce()
-                val pending = coordinator.pendingChanges()
+                // Sync does network and database work, so it must not run on the main thread
+                // this ViewModel scope uses by default.
+                val outcome = withContext(Dispatchers.IO) { coordinator.syncOnce() }
+                val pending = withContext(Dispatchers.IO) { coordinator.pendingChanges() }
                 val state = if (pending > 0) SyncState.PENDING else SyncState.UP_TO_DATE
                 val message = buildString {
                     append("Pulled ${outcome.pulled}, pushed ${outcome.pushed}")
