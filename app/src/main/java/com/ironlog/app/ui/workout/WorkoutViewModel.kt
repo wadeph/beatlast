@@ -7,6 +7,7 @@ import com.ironlog.app.data.WorkoutRepository
 import com.ironlog.app.data.db.SessionEntity
 import com.ironlog.app.data.db.SessionExerciseEntity
 import com.ironlog.app.data.db.SetEntity
+import com.ironlog.app.domain.MuscleGroup
 import com.ironlog.app.domain.PreviousResults
 import com.ironlog.app.domain.Progression
 import com.ironlog.app.domain.ProgressionCue
@@ -18,11 +19,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
-/** One row in the workout screen: today's set plus the previous session's result. */
+/** One round in the reps page: today's set plus the previous session's result. */
 data class SetRow(
     val set: SetEntity,
     val previous: SetSnapshot?,
@@ -41,15 +40,31 @@ data class WorkoutUiState(
     val session: SessionEntity? = null,
     val blocks: List<ExerciseBlock> = emptyList(),
     val unit: WeightUnit = WeightUnit.KG,
-    val progressionCueEnabled: Boolean = true,
     val restRemainingMillis: Long = 0L,
     val restTotalSeconds: Int = 0,
     val restExerciseName: String? = null,
     val lastCompletedSetId: String? = null,
-    val structureChanged: Boolean = false,
+    val message: String? = null,
     val loading: Boolean = true
-)
+) {
+    val exerciseName: String
+        get() = blocks.firstOrNull()?.sessionExercise?.exerciseName
+            ?: session?.routineName
+            ?: "Exercise"
 
+    val muscleLabel: String
+        get() = blocks.firstOrNull()?.sessionExercise?.primaryMuscle
+            ?.let { MuscleGroup.fromName(it).label }
+            ?: ""
+}
+
+/**
+ * Backs the reps page for one exercise.
+ *
+ * Every input is written to Room as it is typed, so leaving the page, locking the phone or
+ * killing the app never loses a round. "Done" closes the exercise and records every round
+ * that has reps entered.
+ */
 class WorkoutViewModel(
     private val repository: WorkoutRepository,
     private val sessionId: String
@@ -59,7 +74,6 @@ class WorkoutViewModel(
     val state: StateFlow<WorkoutUiState> = _state.asStateFlow()
 
     private val dismissedCues = MutableStateFlow<Set<String>>(emptySet())
-    private var sessionStartedStructure: Set<String>? = null
 
     init {
         viewModelScope.launch {
@@ -69,8 +83,7 @@ class WorkoutViewModel(
             ) { prefs, _ -> prefs }
                 .collect { prefs ->
                     _state.value = _state.value.copy(
-                        unit = WeightUnit.fromName(prefs.unit),
-                        progressionCueEnabled = prefs.progressionCueEnabled
+                        unit = WeightUnit.fromName(prefs.unit)
                     )
                 }
         }
@@ -88,22 +101,20 @@ class WorkoutViewModel(
         val prefs = repository.prefs()
         val unit = WeightUnit.fromName(prefs.unit)
 
-        if (sessionStartedStructure == null) {
-            sessionStartedStructure = sessionExercises.map { it.exerciseId }.toSet()
-        }
-        val changed = sessionStartedStructure != sessionExercises.map { it.exerciseId }.toSet()
-
         val blocks = sessionExercises.map { se ->
             val sets = allSets.filter { it.sessionExerciseId == se.id }
             val previous = repository.previousResults(se.exerciseId, sessionId)
             val rows = buildRows(sets, previous)
+            val lastSession = repository.lastFinishedSnapshot(se.exerciseId, sessionId)
             val cue = if (prefs.progressionCueEnabled && !se.skipped) {
+                // Without a routine the most recent session defines the working set count,
+                // while the rep range (8-12) and increment come from the exercise defaults.
                 Progression.evaluate(
-                    programmedSets = se.plannedSets,
+                    programmedSets = lastSession?.workingSets?.size ?: se.plannedSets,
                     repMin = se.repMin,
                     repMax = se.repMax,
-                    incrementKg = se.incrementKg,
-                    lastSession = repository.lastFinishedSnapshot(se.exerciseId, sessionId)
+                    incrementKg = prefs.defaultIncrementKg,
+                    lastSession = lastSession
                 )
             } else {
                 null
@@ -121,31 +132,21 @@ class WorkoutViewModel(
             session = session,
             blocks = blocks,
             unit = unit,
-            progressionCueEnabled = prefs.progressionCueEnabled,
-            structureChanged = changed,
             loading = false
         )
         updateRest(session)
     }
 
     /**
-     * Builds rows in display order and lines each row up with the previous session's result
-     * at the same position within its type. Warm-ups match warm-ups, working sets match
-     * working sets, so 10/9/8 from last time land on rows 1/2/3.
+     * Builds rows in display order and lines each round up with the previous session's
+     * result at the same position, so 10/9/8 from last time land on Round 1/2/3.
      */
     private fun buildRows(sets: List<SetEntity>, previous: PreviousResults?): List<SetRow> {
-        val ordered = sets.sortedWith(
-            compareBy({ it.type != SetType.WARMUP.name }, { it.position })
-        )
-        var warmupIndex = 0
-        var workingIndex = 0
-        return ordered.map { set ->
-            val type = SetType.fromName(set.type)
-            val index = when (type) {
-                SetType.WARMUP -> warmupIndex++
-                SetType.WORKING -> workingIndex++
-            }
-            SetRow(set = set, previous = previous?.forRow(type, index), indexWithinType = index)
+        val ordered = sets
+            .filter { it.type != SetType.WARMUP.name }
+            .sortedBy { it.position }
+        return ordered.mapIndexed { index, set ->
+            SetRow(set = set, previous = previous?.forRow(SetType.WORKING, index), indexWithinType = index)
         }
     }
 
@@ -179,26 +180,10 @@ class WorkoutViewModel(
         viewModelScope.launch { repository.updateSetReps(setId, value) }
     }
 
-    fun setRir(setId: String, rir: String) {
-        val value = rir.trim().ifBlank { null }?.toIntOrNull()
-        viewModelScope.launch { repository.updateSetRir(setId, value) }
-    }
-
-    /** Copies a previous result into today's set so it can be adjusted before completing. */
+    /** Copies a previous result into today's round so it can be adjusted before completing. */
     fun copyPrevious(setId: String, previous: SetSnapshot) {
         viewModelScope.launch {
             repository.copyPreviousIntoSet(setId, previous)
-            refresh()
-        }
-    }
-
-    fun copyAllPrevious(sessionExerciseId: String) {
-        viewModelScope.launch {
-            val block = _state.value.blocks.firstOrNull { it.sessionExercise.id == sessionExerciseId }
-                ?: return@launch
-            block.rows.forEach { row ->
-                row.previous?.let { repository.copyPreviousIntoSet(row.set.id, it) }
-            }
             refresh()
         }
     }
@@ -219,37 +204,16 @@ class WorkoutViewModel(
         }
     }
 
-    fun addSet(sessionExerciseId: String, type: SetType) {
+    fun addRound(sessionExerciseId: String) {
         viewModelScope.launch {
-            repository.addSet(sessionExerciseId, type)
+            repository.addSet(sessionExerciseId, SetType.WORKING)
             refresh()
         }
     }
 
-    fun deleteSet(setId: String) {
+    fun deleteRound(setId: String) {
         viewModelScope.launch {
             repository.deleteSetById(setId)
-            refresh()
-        }
-    }
-
-    fun addExercise(exerciseId: String) {
-        viewModelScope.launch {
-            repository.addExerciseToSession(sessionId, exerciseId)
-            refresh()
-        }
-    }
-
-    fun skipExercise(sessionExerciseId: String, skipped: Boolean) {
-        viewModelScope.launch {
-            repository.setExerciseSkipped(sessionExerciseId, skipped)
-            refresh()
-        }
-    }
-
-    fun removeExercise(sessionExerciseId: String) {
-        viewModelScope.launch {
-            repository.removeExerciseFromSession(sessionExerciseId)
             refresh()
         }
     }
@@ -278,43 +242,57 @@ class WorkoutViewModel(
     }
 
     /**
-     * Applies the progression cue to this session's targets. The routine is only updated when
-     * [updateRoutine] is true, which the UI asks about explicitly.
+     * Applies the progression cue only because the user tapped it. A weight increase fills
+     * the suggested weight into rounds that are still empty; a rep target updates the
+     * session target. Nothing changes unless the user chooses to apply.
      */
-    fun applyCue(sessionExerciseId: String, cue: ProgressionCue, updateRoutine: Boolean) {
+    fun applyCue(sessionExerciseId: String, cue: ProgressionCue) {
         viewModelScope.launch {
             when (cue) {
                 is ProgressionCue.IncreaseWeight -> {
-                    // The cue changes the working weight, which the lifter enters per set.
-                    // Nothing structural to change; just acknowledge it.
+                    val block = _state.value.blocks
+                        .firstOrNull { it.sessionExercise.id == sessionExerciseId }
+                    block?.rows
+                        ?.filter { !it.set.completed && it.set.reps == 0 }
+                        ?.forEach { row ->
+                            repository.updateSetWeight(row.set.id, cue.suggestedWeightKg)
+                        }
                 }
 
                 is ProgressionCue.AimForAnotherRep -> {
                     repository.updateSessionExerciseTargets(
                         sessionExerciseId = sessionExerciseId,
-                        repMin = minOf(cue.targetReps, _state.value.blocks
-                            .firstOrNull { it.sessionExercise.id == sessionExerciseId }
-                            ?.sessionExercise?.repMax ?: cue.targetReps)
+                        repMin = cue.targetReps
                     )
                 }
-            }
-            if (updateRoutine) {
-                repository.applyCueToRoutine(sessionId, sessionExerciseId, cue)
             }
             dismissCue(sessionExerciseId)
             refresh()
         }
     }
 
-    fun finish(updateRoutine: Boolean) {
+    fun finishExercise(onFinished: () -> Unit) {
         viewModelScope.launch {
-            if (updateRoutine) repository.updateRoutineFromSession(sessionId)
-            repository.finishSession(sessionId)
+            val finished = repository.finishExerciseSession(sessionId)
+            if (finished) {
+                onFinished()
+            } else {
+                _state.value = _state.value.copy(
+                    message = "Enter reps for at least one round before tapping Done."
+                )
+            }
         }
     }
 
-    fun discard() {
-        viewModelScope.launch { repository.discardSession(sessionId) }
+    fun discard(onDiscarded: () -> Unit) {
+        viewModelScope.launch {
+            repository.discardSession(sessionId)
+            onDiscarded()
+        }
+    }
+
+    fun clearMessage() {
+        _state.value = _state.value.copy(message = null)
     }
 
     companion object {

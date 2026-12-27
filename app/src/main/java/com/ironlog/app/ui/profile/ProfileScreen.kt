@@ -494,7 +494,7 @@ private fun TrainingTotals(state: ProfileUiState) {
             }
             if (!summary.hasTraining) {
                 Text(
-                    "No finished workouts yet. Start a routine and these totals fill in.",
+                    "No finished exercises yet. Finish one on the Train tab and these totals fill in.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.testTag("profile-empty")
@@ -509,7 +509,7 @@ private fun TrainingTotals(state: ProfileUiState) {
             ) {
                 StatTile(
                     value = summary.finishedWorkouts.toString(),
-                    label = "workouts",
+                    label = "exercises",
                     modifier = Modifier.weight(1f)
                 )
                 StatTile(

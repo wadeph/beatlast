@@ -1,7 +1,6 @@
 package com.ironlog.app.ui.workout
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,7 +22,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -50,53 +48,47 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.ironlog.app.data.db.ExerciseEntity
-import com.ironlog.app.data.db.SetEntity
+import com.ironlog.app.domain.MuscleGroup
 import com.ironlog.app.domain.ProgressionCue
 import com.ironlog.app.domain.SetSnapshot
-import com.ironlog.app.domain.SetType
 import com.ironlog.app.domain.Units
 import com.ironlog.app.domain.WeightUnit
 import com.ironlog.app.ui.components.NumberStepper
 import kotlinx.coroutines.delay
 
+/**
+ * Reps page for one exercise.
+ *
+ * Round 1 is shown by default with weight and reps fields on the right; "Add Round 2" (and
+ * so on) appends another row, and the Done button at the bottom finishes the exercise.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WorkoutScreen(
     state: WorkoutUiState,
-    exercises: List<ExerciseEntity>,
     onWeightChange: (String, String) -> Unit,
     onRepsChange: (String, String) -> Unit,
-    onRirChange: (String, String) -> Unit,
     onCopyPrevious: (String, SetSnapshot) -> Unit,
-    onCopyAllPrevious: (String) -> Unit,
     onComplete: (String) -> Unit,
     onUndo: (String) -> Unit,
-    onAddSet: (String, SetType) -> Unit,
-    onDeleteSet: (String) -> Unit,
-    onAddExercise: (String) -> Unit,
-    onSkipExercise: (String, Boolean) -> Unit,
-    onRemoveExercise: (String) -> Unit,
+    onAddRound: (String) -> Unit,
+    onDeleteRound: (String) -> Unit,
     onAddRest: () -> Unit,
     onSkipRest: () -> Unit,
     onTickRest: () -> Unit,
-    onApplyCue: (String, ProgressionCue, Boolean) -> Unit,
+    onApplyCue: (String, ProgressionCue) -> Unit,
     onDismissCue: (String) -> Unit,
-    onFinish: (Boolean) -> Unit,
+    onDone: () -> Unit,
     onDiscard: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onMessageShown: () -> Unit
 ) {
     val snackbar = remember { SnackbarHostState() }
-    var showAddExercise by remember { mutableStateOf(false) }
-    var showFinishDialog by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
-    var undoCandidate by remember { mutableStateOf<String?>(null) }
 
     // Rest countdown ticks from the persisted end time, so it stays correct after the app
     // was backgrounded or the process was killed.
@@ -107,19 +99,25 @@ fun WorkoutScreen(
         }
     }
 
+    LaunchedEffect(state.message) {
+        val message = state.message
+        if (message != null) {
+            snackbar.showSnackbar(message)
+            onMessageShown()
+        }
+    }
+
     LaunchedEffect(state.lastCompletedSetId) {
         val id = state.lastCompletedSetId
         if (id != null) {
-            undoCandidate = id
             val result = snackbar.showSnackbar(
-                message = "Set completed",
+                message = "Round completed",
                 actionLabel = "Undo",
                 withDismissAction = true
             )
             if (result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
                 onUndo(id)
             }
-            undoCandidate = null
         }
     }
 
@@ -130,12 +128,19 @@ fun WorkoutScreen(
                 title = {
                     Column {
                         Text(
-                            state.session?.routineName ?: "Workout",
+                            state.exerciseName,
                             style = MaterialTheme.typography.titleMedium
                         )
-                        state.session?.let {
+                        val subtitle = buildString {
+                            if (state.muscleLabel.isNotBlank()) append(state.muscleLabel)
+                            if (state.session != null) {
+                                if (isNotEmpty()) append(" · ")
+                                append(if (state.session.restEndsAt != null) "Resting" else "In progress")
+                            }
+                        }
+                        if (subtitle.isNotBlank()) {
                             Text(
-                                text = if (it.restEndsAt != null) "Resting" else "In progress",
+                                text = subtitle,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -148,8 +153,8 @@ fun WorkoutScreen(
                     }
                 },
                 actions = {
-                    TextButton(onClick = { showFinishDialog = true }) {
-                        Text("Finish")
+                    TextButton(onClick = { showDiscardDialog = true }) {
+                        Text("Discard")
                     }
                 }
             )
@@ -173,86 +178,41 @@ fun WorkoutScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 items(state.blocks, key = { it.sessionExercise.id }) { block ->
-                    ExerciseCard(
+                    RoundsCard(
                         block = block,
                         unit = state.unit,
                         onWeightChange = onWeightChange,
                         onRepsChange = onRepsChange,
-                        onRirChange = onRirChange,
                         onCopyPrevious = onCopyPrevious,
-                        onCopyAllPrevious = onCopyAllPrevious,
                         onComplete = onComplete,
                         onUndo = onUndo,
-                        onAddSet = onAddSet,
-                        onDeleteSet = onDeleteSet,
-                        onSkipExercise = onSkipExercise,
-                        onRemoveExercise = onRemoveExercise,
+                        onAddRound = onAddRound,
+                        onDeleteRound = onDeleteRound,
                         onApplyCue = onApplyCue,
                         onDismissCue = onDismissCue
                     )
                 }
-
-                item {
-                    OutlinedButton(
-                        onClick = { showAddExercise = true },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 56.dp)
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Add exercise")
-                    }
-                }
             }
 
+            // Done finishes the exercise; the button sits at the bottom for one-handed use.
             Surface(tonalElevation = 3.dp) {
-                Row(
+                Button(
+                    onClick = onDone,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { showDiscardDialog = true },
-                        modifier = Modifier.weight(1f).heightIn(min = 56.dp)
-                    ) { Text("Discard") }
-                    Button(
-                        onClick = { showFinishDialog = true },
-                        modifier = Modifier.weight(2f).heightIn(min = 56.dp)
-                    ) { Text("Finish workout") }
-                }
+                        .padding(12.dp)
+                        .heightIn(min = 56.dp)
+                        .testTag("done-exercise")
+                ) { Text("Done") }
             }
         }
-    }
-
-    if (showAddExercise) {
-        AddExerciseDialog(
-            exercises = exercises,
-            onPick = {
-                onAddExercise(it)
-                showAddExercise = false
-            },
-            onDismiss = { showAddExercise = false }
-        )
-    }
-
-    if (showFinishDialog) {
-        FinishDialog(
-            structureChanged = state.structureChanged,
-            onConfirm = { updateRoutine ->
-                showFinishDialog = false
-                onFinish(updateRoutine)
-            },
-            onDismiss = { showFinishDialog = false }
-        )
     }
 
     if (showDiscardDialog) {
         AlertDialog(
             onDismissRequest = { showDiscardDialog = false },
-            title = { Text("Discard this workout?") },
-            text = { Text("Everything logged in this session will be removed.") },
+            title = { Text("Discard this exercise?") },
+            text = { Text("Everything logged for this exercise will be removed.") },
             confirmButton = {
                 TextButton(onClick = {
                     showDiscardDialog = false
@@ -314,155 +274,95 @@ private fun RestTimerBar(
 }
 
 @Composable
-private fun ExerciseCard(
+private fun RoundsCard(
     block: ExerciseBlock,
     unit: WeightUnit,
     onWeightChange: (String, String) -> Unit,
     onRepsChange: (String, String) -> Unit,
-    onRirChange: (String, String) -> Unit,
     onCopyPrevious: (String, SetSnapshot) -> Unit,
-    onCopyAllPrevious: (String) -> Unit,
     onComplete: (String) -> Unit,
     onUndo: (String) -> Unit,
-    onAddSet: (String, SetType) -> Unit,
-    onDeleteSet: (String) -> Unit,
-    onSkipExercise: (String, Boolean) -> Unit,
-    onRemoveExercise: (String) -> Unit,
-    onApplyCue: (String, ProgressionCue, Boolean) -> Unit,
+    onAddRound: (String) -> Unit,
+    onDeleteRound: (String) -> Unit,
+    onApplyCue: (String, ProgressionCue) -> Unit,
     onDismissCue: (String) -> Unit
 ) {
     val se = block.sessionExercise
-    var expanded by remember { mutableStateOf(true) }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Column(Modifier.padding(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = se.exerciseName,
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.alpha(if (se.skipped) 0.5f else 1f)
-                    )
-                    Text(
-                        text = "${se.plannedSets} × ${se.repMin}–${se.repMax} · rest ${se.restSeconds}s",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                TextButton(onClick = { expanded = !expanded }) {
-                    Text(if (expanded) "Hide" else "Show")
-                }
-            }
+            Text(
+                text = se.exerciseName,
+                style = MaterialTheme.typography.titleLarge
+            )
+            Text(
+                text = "${MuscleGroup.fromName(se.primaryMuscle).label} · rest ${se.restSeconds}s",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
-            if (block.cue != null && !block.cueDismissed && !se.skipped) {
+            if (block.cue != null && !block.cueDismissed) {
                 CueBanner(
                     cue = block.cue,
                     unit = unit,
-                    onApply = { updateRoutine -> onApplyCue(se.id, block.cue, updateRoutine) },
+                    onApply = { onApplyCue(se.id, block.cue) },
                     onDismiss = { onDismissCue(se.id) }
                 )
             }
 
-            if (expanded && !se.skipped) {
-                Spacer(Modifier.height(8.dp))
-                HeaderRow()
-                block.rows.forEach { row ->
-                    SetRowView(
-                        row = row,
-                        unit = unit,
-                        isBodyweight = se.isBodyweight,
-                        onWeightChange = onWeightChange,
-                        onRepsChange = onRepsChange,
-                        onRirChange = onRirChange,
-                        onCopyPrevious = onCopyPrevious,
-                        onComplete = onComplete,
-                        onUndo = onUndo,
-                        onDeleteSet = onDeleteSet
-                    )
-                }
+            Spacer(Modifier.height(8.dp))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { onAddSet(se.id, SetType.WORKING) },
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                    ) { Text("+ Working") }
-                    OutlinedButton(
-                        onClick = { onAddSet(se.id, SetType.WARMUP) },
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                    ) { Text("+ Warm-up") }
-                }
-
-                if (block.previous != null) {
-                    TextButton(
-                        onClick = { onCopyAllPrevious(se.id) },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    ) { Text("Copy all previous results") }
-                }
+            block.rows.forEachIndexed { index, row ->
+                RoundRow(
+                    row = row,
+                    roundNumber = index + 1,
+                    unit = unit,
+                    isBodyweight = se.isBodyweight,
+                    canRemove = block.rows.size > 1,
+                    onWeightChange = onWeightChange,
+                    onRepsChange = onRepsChange,
+                    onCopyPrevious = onCopyPrevious,
+                    onComplete = onComplete,
+                    onUndo = onUndo,
+                    onDeleteRound = onDeleteRound
+                )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { onAddRound(se.id) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .testTag("add-round")
             ) {
-                TextButton(
-                    onClick = { onSkipExercise(se.id, !se.skipped) },
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                ) { Text(if (se.skipped) "Unskip" else "Skip") }
-                TextButton(
-                    onClick = { onRemoveExercise(se.id) },
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                ) { Text("Remove") }
+                Icon(Icons.Default.Add, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Add Round ${block.rows.size + 1}")
             }
         }
     }
 }
 
 @Composable
-private fun HeaderRow() {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Text("SET", style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(34.dp))
-        Text(
-            "PREVIOUS",
-            style = MaterialTheme.typography.labelSmall,
-            modifier = Modifier.weight(1.1f),
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Text(
-            "TODAY",
-            style = MaterialTheme.typography.labelSmall,
-            modifier = Modifier.weight(2f),
-            color = MaterialTheme.colorScheme.primary
-        )
-        Spacer(Modifier.width(56.dp))
-    }
-}
-
-@Composable
-private fun SetRowView(
+private fun RoundRow(
     row: SetRow,
+    roundNumber: Int,
     unit: WeightUnit,
     isBodyweight: Boolean,
+    canRemove: Boolean,
     onWeightChange: (String, String) -> Unit,
     onRepsChange: (String, String) -> Unit,
-    onRirChange: (String, String) -> Unit,
     onCopyPrevious: (String, SetSnapshot) -> Unit,
     onComplete: (String) -> Unit,
     onUndo: (String) -> Unit,
-    onDeleteSet: (String) -> Unit
+    onDeleteRound: (String) -> Unit
 ) {
     val set = row.set
-    val isWarmup = SetType.fromName(set.type) == SetType.WARMUP
-    var showRir by remember(set.id) { mutableStateOf(set.rir != null) }
+    val previous = row.previous
 
     Column(
         modifier = Modifier
@@ -474,98 +374,74 @@ private fun SetRowView(
                 RoundedCornerShape(10.dp)
             )
             .padding(6.dp)
+            .testTag("round-$roundNumber")
     ) {
         Row(
-            verticalAlignment = Alignment.Top,
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Set number + type badge
-            Column(modifier = Modifier.width(34.dp).padding(top = 4.dp)) {
-                Text(
-                    text = if (isWarmup) "W" else "${row.indexWithinType + 1}",
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Text(
-                    text = if (isWarmup) "warm" else "work",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
-                )
-            }
-
-            // Previous result, visually distinct from today's entry.
-            Box(
+            // Round label on the left, with last time's result visually distinct from today.
+            Column(
                 modifier = Modifier
                     .weight(1.1f)
                     .heightIn(min = 56.dp)
-                    .border(
-                        1.dp,
-                        MaterialTheme.colorScheme.outlineVariant,
-                        RoundedCornerShape(10.dp)
-                    )
-                    .background(
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        RoundedCornerShape(10.dp)
-                    )
-                    .clickable(enabled = row.previous != null && !set.completed) {
-                        row.previous?.let { onCopyPrevious(set.id, it) }
+                    .clickable(enabled = previous != null && !set.completed) {
+                        previous?.let { onCopyPrevious(set.id, it) }
                     }
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                contentAlignment = Alignment.CenterStart
+                    .padding(top = 4.dp)
+                    .testTag("previous-round-$roundNumber")
             ) {
-                val previous = row.previous
+                Text(
+                    text = "Round $roundNumber",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
                 if (previous == null) {
                     Text(
-                        text = "—",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = "No previous",
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
-                    Column {
-                        Text(
-                            text = if (isBodyweight && previous.weightKg == 0.0) {
-                                "BW × ${previous.reps}"
-                            } else {
-                                "${Units.formatWeightValue(previous.weightKg, unit)} × ${previous.reps}"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "tap to copy",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                        )
+                    val weightText = if (isBodyweight && previous.weightKg == 0.0) {
+                        "BW"
+                    } else {
+                        "${Units.formatWeightValue(previous.weightKg, unit)} ${unit.label}"
                     }
+                    Text(
+                        text = "Last $weightText × ${previous.reps}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "tap to copy",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                    )
                 }
             }
 
-            // Today's entry: weight and reps side by side.
-            Row(
-                modifier = Modifier.weight(2f),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                NumberStepper(
-                    value = if (set.weightKg == 0.0 && isBodyweight) ""
-                    else Units.formatWeightValue(set.weightKg, unit),
-                    onValueChange = { onWeightChange(set.id, it) },
-                    label = if (isBodyweight && set.weightKg == 0.0) "BW" else unit.label,
-                    step = if (unit == WeightUnit.KG) 2.5 else 5.0,
-                    enabled = !set.completed,
-                    modifier = Modifier.weight(1f)
-                )
-                NumberStepper(
-                    value = if (set.reps == 0) "" else set.reps.toString(),
-                    onValueChange = { onRepsChange(set.id, it) },
-                    label = "reps",
-                    step = 1.0,
-                    allowDecimal = false,
-                    enabled = !set.completed,
-                    modifier = Modifier.weight(1f)
-                )
-            }
+            // Today's entry: weight and reps fields on the right.
+            NumberStepper(
+                value = if (set.weightKg == 0.0 && isBodyweight) ""
+                else Units.formatWeightValue(set.weightKg, unit),
+                onValueChange = { onWeightChange(set.id, it) },
+                label = if (isBodyweight && set.weightKg == 0.0) "BW" else unit.label,
+                step = if (unit == WeightUnit.KG) 2.5 else 5.0,
+                enabled = !set.completed,
+                modifier = Modifier.weight(1f)
+            )
+            NumberStepper(
+                value = if (set.reps == 0) "" else set.reps.toString(),
+                onValueChange = { onRepsChange(set.id, it) },
+                label = "reps",
+                step = 1.0,
+                allowDecimal = false,
+                enabled = !set.completed,
+                modifier = Modifier.weight(1f)
+            )
 
-            // Complete / undo. Large target, one tap.
+            // Complete / undo. Large target, one tap; completing a round starts the rest timer.
             Box(
                 modifier = Modifier
                     .size(56.dp)
@@ -577,47 +453,30 @@ private fun SetRowView(
                     .clickable {
                         if (set.completed) onUndo(set.id) else onComplete(set.id)
                     }
-                    .testTag("complete-${set.id}"),
+                    .testTag("complete-round-$roundNumber"),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = if (set.completed) Icons.Default.Undo else Icons.Default.Check,
-                    contentDescription = if (set.completed) "Undo set" else "Complete set",
+                    contentDescription = if (set.completed) "Undo round $roundNumber" else "Complete round $roundNumber",
                     tint = if (set.completed) MaterialTheme.colorScheme.onPrimary
                     else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
 
-        // Secondary controls: optional RIR and delete.
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Spacer(Modifier.width(34.dp))
-            if (showRir) {
-                NumberStepper(
-                    value = set.rir?.toString() ?: "",
-                    onValueChange = { onRirChange(set.id, it) },
-                    label = "RIR",
-                    step = 1.0,
-                    allowDecimal = false,
-                    enabled = !set.completed,
-                    modifier = Modifier.width(96.dp)
-                )
-            } else {
-                TextButton(
-                    onClick = { showRir = true },
-                    modifier = Modifier.heightIn(min = 44.dp)
-                ) { Text("+ RIR") }
-            }
-            Spacer(Modifier.weight(1f))
-            IconButton(
-                onClick = { onDeleteSet(set.id) },
-                modifier = Modifier.size(44.dp)
+        if (canRemove) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
             ) {
-                Icon(Icons.Default.Delete, contentDescription = "Delete set")
+                TextButton(
+                    onClick = { onDeleteRound(set.id) },
+                    modifier = Modifier.heightIn(min = 40.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text("Remove round $roundNumber")
+                }
             }
         }
     }
@@ -627,127 +486,38 @@ private fun SetRowView(
 private fun CueBanner(
     cue: ProgressionCue,
     unit: WeightUnit,
-    onApply: (Boolean) -> Unit,
+    onApply: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var askRoutine by remember { mutableStateOf(false) }
-
     val text = when (cue) {
         is ProgressionCue.AimForAnotherRep ->
-            "You hit ${cue.setsAtTop}/${cue.totalSets} sets at the top of the range. " +
+            "You hit ${cue.setsAtTop} of ${cue.totalSets} rounds at the top of the rep range. " +
                 "Aim for ${cue.targetReps} reps at ${Units.formatWeight(cue.weightKg, unit)}."
 
         is ProgressionCue.IncreaseWeight ->
-            "All sets reached the top of the range. " +
+            "Every round reached the top of the range. " +
                 "Try ${Units.formatWeight(cue.suggestedWeightKg, unit)} next time."
     }
 
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
     ) {
         Column(Modifier.padding(10.dp)) {
             Text(text, style = MaterialTheme.typography.bodyMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { askRoutine = true }) { Text("Apply") }
+                TextButton(onClick = onApply) {
+                    Text(
+                        if (cue is ProgressionCue.IncreaseWeight) {
+                            "Use ${Units.formatWeight(cue.suggestedWeightKg, unit)}"
+                        } else {
+                            "Apply"
+                        }
+                    )
+                }
                 TextButton(onClick = onDismiss) { Text("Not now") }
             }
         }
-    }
-
-    if (askRoutine) {
-        AlertDialog(
-            onDismissRequest = { askRoutine = false },
-            title = { Text("Apply this cue?") },
-            text = {
-                Text(
-                    "Apply it to this session only, or also update the routine so the next " +
-                        "workout starts from the new target?"
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    askRoutine = false
-                    onApply(true)
-                }) { Text("Update routine") }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    askRoutine = false
-                    onApply(false)
-                }) { Text("This session only") }
-            }
-        )
-    }
-}
-
-@Composable
-private fun AddExerciseDialog(
-    exercises: List<ExerciseEntity>,
-    onPick: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Add exercise") },
-        text = {
-            LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
-                items(exercises, key = { it.id }) { exercise ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp)
-                            .clickable { onPick(exercise.id) }
-                            .padding(vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(exercise.name, style = MaterialTheme.typography.bodyLarge)
-                            Text(
-                                exercise.primaryMuscle.lowercase().replaceFirstChar { it.uppercase() },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
-    )
-}
-
-@Composable
-private fun FinishDialog(
-    structureChanged: Boolean,
-    onConfirm: (Boolean) -> Unit,
-    onDismiss: () -> Unit
-) {
-    if (structureChanged) {
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text("Finish workout?") },
-            text = {
-                Text(
-                    "You changed the exercises in this session. Save those changes to the " +
-                        "routine, or keep the routine as it was?"
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { onConfirm(true) }) { Text("Update routine") }
-            },
-            dismissButton = {
-                TextButton(onClick = { onConfirm(false) }) { Text("Keep routine") }
-            }
-        )
-    } else {
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text("Finish workout?") },
-            text = { Text("Your sets are saved. Finish and close this session?") },
-            confirmButton = { TextButton(onClick = { onConfirm(false) }) { Text("Finish") } },
-            dismissButton = { TextButton(onClick = onDismiss) { Text("Keep logging") } }
-        )
     }
 }

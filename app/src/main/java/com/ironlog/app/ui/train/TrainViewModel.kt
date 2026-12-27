@@ -4,7 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.ironlog.app.data.WorkoutRepository
-import com.ironlog.app.data.db.RoutineEntity
+import com.ironlog.app.data.db.ExerciseEntity
 import com.ironlog.app.data.db.SessionEntity
 import com.ironlog.app.sync.SyncState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,8 +15,9 @@ import kotlinx.coroutines.launch
 
 data class TrainUiState(
     val inProgress: SessionEntity? = null,
-    val routines: List<RoutineEntity> = emptyList(),
-    val recentSessions: List<SessionEntity> = emptyList(),
+    val inProgressExerciseId: String? = null,
+    val inProgressExerciseName: String? = null,
+    val exercises: List<ExerciseEntity> = emptyList(),
     val syncState: SyncState = SyncState.DISABLED,
     val loading: Boolean = true
 )
@@ -30,14 +31,15 @@ class TrainViewModel(private val repository: WorkoutRepository) : ViewModel() {
         viewModelScope.launch {
             combine(
                 repository.observeInProgressSession(),
-                repository.observeRoutines(),
-                repository.observeRecentSessions(10),
+                repository.observeExercises(),
                 repository.observePrefs()
-            ) { inProgress, routines, recent, prefs ->
+            ) { session, exercises, prefs ->
+                val active = session?.let { s -> repository.sessionExercises(s.id).firstOrNull() }
                 TrainUiState(
-                    inProgress = inProgress,
-                    routines = routines,
-                    recentSessions = recent.filter { it.finishedAt != null },
+                    inProgress = session,
+                    inProgressExerciseId = active?.exerciseId,
+                    inProgressExerciseName = active?.exerciseName ?: session?.routineName,
+                    exercises = exercises,
                     syncState = runCatching { SyncState.valueOf(prefs.lastSyncStatus) }
                         .getOrDefault(SyncState.DISABLED),
                     loading = false
@@ -46,17 +48,28 @@ class TrainViewModel(private val repository: WorkoutRepository) : ViewModel() {
         }
     }
 
-    fun startRoutine(routineId: String, onStarted: (String) -> Unit) {
+    /**
+     * Opens an exercise's reps page. An exercise already in progress is resumed; a different
+     * in-progress exercise blocks the switch so no logged rounds are ever stranded.
+     */
+    fun openExercise(
+        exerciseId: String,
+        onOpened: (String) -> Unit,
+        onBlocked: (String) -> Unit
+    ) {
         viewModelScope.launch {
-            val sessionId = repository.startSessionFromRoutine(routineId)
-            onStarted(sessionId)
-        }
-    }
-
-    fun startEmpty(onStarted: (String) -> Unit) {
-        viewModelScope.launch {
-            val sessionId = repository.startEmptySession()
-            onStarted(sessionId)
+            val inProgress = repository.inProgressSession()
+            if (inProgress != null) {
+                val active = repository.sessionExercises(inProgress.id).firstOrNull()
+                if (active?.exerciseId == exerciseId) {
+                    onOpened(inProgress.id)
+                } else {
+                    onBlocked(active?.exerciseName ?: inProgress.routineName)
+                }
+                return@launch
+            }
+            val sessionId = repository.startExerciseSession(exerciseId)
+            onOpened(sessionId)
         }
     }
 

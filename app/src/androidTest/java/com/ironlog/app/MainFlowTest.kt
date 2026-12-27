@@ -367,4 +367,108 @@ class MainFlowTest {
             other.close()
         }
     }
+
+    // ---------------------------------------------------------------- standalone exercise flow
+
+    @Test
+    fun trainCategoriesHaveBroadListsAndSeedingIsIncremental() = runBlocking {
+        val exercises = device.repository.observeExercises().first()
+        listOf("CHEST", "SHOULDERS", "BACK").forEach { muscle ->
+            assertTrue(
+                "$muscle should offer a broad list",
+                exercises.count { it.primaryMuscle == muscle } >= 10
+            )
+        }
+        // The Arm collection gathers biceps, triceps and forearms into one dropdown.
+        val armExercises = exercises.filter {
+            it.primaryMuscle in setOf("BICEPS", "TRICEPS", "FOREARMS")
+        }
+        assertTrue("Arm should offer a broad list", armExercises.size >= 20)
+        assertTrue(armExercises.any { it.id == "builtin:dumbbell-curl" })
+        assertTrue(armExercises.any { it.id == "builtin:preacher-curl" })
+        assertTrue(armExercises.any { it.id == "builtin:overhead-triceps-extension" })
+        assertTrue(armExercises.any { it.id == "builtin:farmers-carry" })
+        val count = exercises.size
+        // Seeding again (for example after an app update) must not duplicate exercises.
+        device.repository.seedIfNeeded()
+        assertEquals(count, device.repository.observeExercises().first().size)
+
+        // Every existing exercise keeps its stable id.
+        assertEquals("Barbell Bench Press", exercises.first { it.id == "builtin:bench-press" }.name)
+        assertEquals("Pull-Up", exercises.first { it.id == "builtin:pull-up" }.name)
+    }
+
+    @Test
+    fun standaloneExerciseStartsWithRoundOneAndAddsMoreRounds() = runBlocking {
+        val sessionId = device.repository.startExerciseSession("builtin:bench-press")
+        val session = device.repository.inProgressSession()!!
+        assertEquals(sessionId, session.id)
+        assertEquals("Barbell Bench Press", session.routineName)
+
+        val exercises = device.repository.sessionExercises(sessionId)
+        assertEquals(1, exercises.size)
+        assertEquals("builtin:bench-press", exercises.single().exerciseId)
+
+        var sets = device.repository.sessionSets(sessionId).sortedBy { it.position }
+        assertEquals("Round 1 is the default row", 1, sets.size)
+        assertEquals(0, sets.single().position)
+        assertEquals(SetType.WORKING.name, sets.single().type)
+
+        device.repository.addSet(exercises.single().id, SetType.WORKING)
+        sets = device.repository.sessionSets(sessionId).sortedBy { it.position }
+        assertEquals(listOf(0, 1), sets.map { it.position })
+    }
+
+    @Test
+    fun doneFinishesExerciseAndRecordsOnlyRoundsWithReps() = runBlocking {
+        val sessionId = device.repository.startExerciseSession("builtin:bench-press")
+        val se = device.repository.sessionExercises(sessionId).single()
+        device.repository.addSet(se.id, SetType.WORKING)
+        device.repository.addSet(se.id, SetType.WORKING)
+        val sets = device.repository.sessionSets(sessionId).sortedBy { it.position }
+
+        // Rounds 1 and 2 are filled in; round 3 is left blank.
+        device.repository.updateSetValues(sets[0].id, 80.0, 10, null)
+        device.repository.updateSetValues(sets[1].id, 80.0, 8, null)
+
+        assertTrue(device.repository.finishExerciseSession(sessionId))
+        assertNull("Done closes the in-progress session", device.repository.inProgressSession())
+
+        val history = device.repository.exerciseHistory()
+        assertEquals(1, history.size)
+        val logged = history.single()
+        assertEquals("builtin:bench-press", logged.exerciseId)
+        assertEquals(listOf(10, 8), logged.workingSets.map { it.reps })
+        assertTrue(logged.workingSets.all { it.weightKg == 80.0 && it.completed })
+    }
+
+    @Test
+    fun doneWithNoRepsDoesNotFinishOrRecordAnEmptyExercise() = runBlocking {
+        val sessionId = device.repository.startExerciseSession("builtin:bench-press")
+        val set = device.repository.sessionSets(sessionId).single()
+        device.repository.updateSetValues(set.id, 80.0, 0, null)
+
+        assertFalse(device.repository.finishExerciseSession(sessionId))
+        assertNotNull(device.repository.inProgressSession())
+        assertTrue(device.repository.exerciseHistory().isEmpty())
+    }
+
+    @Test
+    fun previousResultsForStandaloneExerciseAlignToRounds() = runBlocking {
+        val first = device.repository.startExerciseSession("builtin:bench-press")
+        val se = device.repository.sessionExercises(first).single()
+        device.repository.addSet(se.id, SetType.WORKING)
+        device.repository.addSet(se.id, SetType.WORKING)
+        val sets = device.repository.sessionSets(first).sortedBy { it.position }
+        listOf(10, 9, 8).forEachIndexed { index, reps ->
+            device.repository.updateSetValues(sets[index].id, 80.0, reps, null)
+        }
+        assertTrue(device.repository.finishExerciseSession(first))
+
+        val second = device.repository.startExerciseSession("builtin:bench-press")
+        val previous = device.repository.previousResults("builtin:bench-press", second)!!
+        assertEquals(listOf(10, 9, 8), previous.working.map { it.reps })
+        assertEquals(10, previous.forRow(SetType.WORKING, 0)!!.reps)
+        assertEquals(8, previous.forRow(SetType.WORKING, 2)!!.reps)
+    }
 }

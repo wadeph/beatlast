@@ -82,11 +82,20 @@ class WorkoutRepository(
 
     // ---------------------------------------------------------------- seeding
 
-    /** Installs the built-in exercise library and the editable example routines once. */
+    /**
+     * Installs the built-in exercise library (including exercises added in later releases)
+     * and the editable example routines once.
+     *
+     * Built-ins are matched by their deterministic id against every row ever stored,
+     * including tombstones, so existing data is untouched and a deleted built-in is not
+     * resurrected on the next launch.
+     */
     suspend fun seedIfNeeded() {
-        if (exerciseDao.countActive() == 0) {
+        val knownExerciseIds = exerciseDao.getAllIncludingDeleted().map { it.id }.toSet()
+        val missingBuiltins = SeedData.builtinExercises.filter { it.id !in knownExerciseIds }
+        if (missingBuiltins.isNotEmpty()) {
             exerciseDao.upsertAll(
-                SeedData.builtinExercises.map { it.copy(sync = syncStore.nextMeta(null)) }
+                missingBuiltins.map { it.copy(sync = syncStore.nextMeta(null)) }
             )
         }
         if (routineDao.countActive() == 0) {
@@ -356,7 +365,67 @@ class WorkoutRepository(
         return sessionId
     }
 
-    /** Starts an empty workout the user fills in as they go. */
+    /**
+     * Starts a standalone session for one exercise with a single empty working round.
+     *
+     * Every exercise is logged on its own, so the session snapshots only this exercise and
+     * its own name becomes the session title.
+     */
+    suspend fun startExerciseSession(exerciseId: String): String {
+        val exercise = exerciseDao.getById(exerciseId) ?: error("Exercise not found: $exerciseId")
+        val prefs = prefs()
+        val sessionId = "session:${UUID.randomUUID()}"
+        val sessionExerciseId = "sex:${UUID.randomUUID()}"
+        sessionDao.upsert(
+            SessionEntity(
+                id = sessionId,
+                routineId = null,
+                routineName = exercise.name,
+                startedAt = clock(),
+                finishedAt = null,
+                sync = syncStore.nextMeta(null)
+            )
+        )
+        sessionExerciseDao.upsert(
+            SessionExerciseEntity(
+                id = sessionExerciseId,
+                sessionId = sessionId,
+                exerciseId = exercise.id,
+                exerciseName = exercise.name,
+                primaryMuscle = exercise.primaryMuscle,
+                isBodyweight = exercise.isBodyweight,
+                position = 0,
+                plannedSets = 3,
+                repMin = 8,
+                repMax = 12,
+                restSeconds = prefs.defaultRestSeconds,
+                incrementKg = prefs.defaultIncrementKg,
+                skipped = false,
+                sync = syncStore.nextMeta(null)
+            )
+        )
+        setDao.upsert(
+            SetEntity(
+                id = "set:${UUID.randomUUID()}",
+                sessionId = sessionId,
+                sessionExerciseId = sessionExerciseId,
+                exerciseId = exercise.id,
+                position = 0,
+                type = SetType.WORKING.name,
+                weightKg = 0.0,
+                reps = 0,
+                rir = null,
+                completed = false,
+                completedAt = null,
+                sync = syncStore.nextMeta(null)
+            )
+        )
+        return sessionId
+    }
+
+    /**
+     * Starts an empty workout the user fills in as they go.
+     */
     suspend fun startEmptySession(name: String = "Freestyle session"): String {
         val sessionId = "session:${UUID.randomUUID()}"
         sessionDao.upsert(
@@ -681,6 +750,44 @@ class WorkoutRepository(
                 sync = syncStore.nextMeta(session.sync)
             )
         )
+    }
+
+    /**
+     * Finishes the exercise from the Done button.
+     *
+     * Every working round with reps entered is marked completed (so rounds typed without
+     * tapping the per-round check are still recorded), empty rounds are left out, and the
+     * session is closed. Returns false when no round has any reps, so an untouched exercise
+     * is never written into history.
+     */
+    suspend fun finishExerciseSession(sessionId: String): Boolean {
+        val session = sessionDao.getById(sessionId) ?: return false
+        if (session.finishedAt != null) return false
+        val entered = setDao.getForSession(sessionId)
+            .filter { SetType.fromName(it.type) == SetType.WORKING && it.reps > 0 }
+        if (entered.isEmpty()) return false
+        val now = clock()
+        entered.forEach { set ->
+            if (!set.completed) {
+                setDao.upsert(
+                    set.copy(
+                        completed = true,
+                        completedAt = now,
+                        sync = syncStore.nextMeta(set.sync)
+                    )
+                )
+            }
+        }
+        sessionDao.upsert(
+            session.copy(
+                finishedAt = now,
+                restEndsAt = null,
+                restTotalSeconds = 0,
+                restExerciseName = null,
+                sync = syncStore.nextMeta(session.sync)
+            )
+        )
+        return true
     }
 
     suspend fun discardSession(sessionId: String) {

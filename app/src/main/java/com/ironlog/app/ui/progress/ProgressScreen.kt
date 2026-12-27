@@ -2,8 +2,8 @@ package com.ironlog.app.ui.progress
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,29 +22,50 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ironlog.app.domain.HistoryEntry
-import com.ironlog.app.domain.MuscleGroup
-import com.ironlog.app.domain.MuscleVolume
 import com.ironlog.app.domain.Units
 import com.ironlog.app.domain.WeightUnit
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
+/**
+ * Progress tab.
+ *
+ * Starts empty. Each finished exercise appears at the top of the list; tapping it opens
+ * that exercise's history by date.
+ */
 @Composable
 fun ProgressScreen(
     state: ProgressUiState,
-    onSelectExercise: (String) -> Unit,
-    onSelectMuscle: (MuscleGroup?) -> Unit,
-    onChangeWeek: (Int) -> Unit
+    onSelectEntry: (String, String) -> Unit,
+    onBackToList: () -> Unit
 ) {
-    val formatter = remember { SimpleDateFormat("EEE d MMM yyyy", Locale.getDefault()) }
+    if (state.selectedExerciseId != null) {
+        ExerciseHistoryView(state = state, onBack = onBackToList)
+    } else {
+        FinishedExerciseList(state = state, onSelectEntry = onSelectEntry)
+    }
+}
+
+@Composable
+private fun FinishedExerciseList(
+    state: ProgressUiState,
+    onSelectEntry: (String, String) -> Unit
+) {
+    val formatter = remember { SimpleDateFormat("MM-dd-yyyy", Locale.getDefault()) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -53,89 +74,147 @@ fun ProgressScreen(
     ) {
         item { Text("Progress", style = MaterialTheme.typography.titleLarge) }
 
-        // ---------------------------------------------------------- weekly volume
-        item {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Weekly working sets", style = MaterialTheme.typography.titleMedium)
-                        Row {
-                            TextButton(onClick = { onChangeWeek(-1) }) { Text("‹") }
-                            TextButton(onClick = { onChangeWeek(1) }) { Text("›") }
-                        }
-                    }
-                    state.weekly?.let { weekly ->
+        when {
+            state.loading -> item {
+                Text(
+                    "Loading…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            state.entries.isEmpty() -> item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("progress-empty")
+                ) {
+                    Column(Modifier.padding(20.dp)) {
                         Text(
-                            text = "Week of ${weekly.weekStart} · ${weekly.totalWorkingSets} working sets",
+                            "Nothing finished yet",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Finish an exercise on the Train tab and it will appear here at the " +
+                                "top. Tap it to see its history.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            else -> items(state.entries, key = { it.entryId }) { entry ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectEntry(entry.exerciseId, entry.exerciseName) }
+                        .testTag("progress-entry-${entry.entryId}")
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = entry.exerciseName,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = entry.muscle.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Text(
+                            text = formatter.format(Date(entry.startedAt)),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Spacer(Modifier.height(10.dp))
-                        if (weekly.muscles.isEmpty()) {
-                            Text(
-                                "No working sets logged this week.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
-                            val max = weekly.muscles.maxOf { it.workingSets }.coerceAtLeast(1)
-                            weekly.muscles.forEach { muscleVolume ->
-                                MuscleBar(
-                                    volume = muscleVolume,
-                                    max = max,
-                                    selected = state.selectedMuscle == muscleVolume.muscle,
-                                    onClick = {
-                                        onSelectMuscle(
-                                            if (state.selectedMuscle == muscleVolume.muscle) null
-                                            else muscleVolume.muscle
-                                        )
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Tapping a muscle shows which exercises contributed.
-        state.selectedMuscleDetail?.let { detail ->
-            item {
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(14.dp)) {
-                        Text(
-                            "${detail.muscle.label} — ${detail.workingSets} working sets",
-                            style = MaterialTheme.typography.titleMedium
-                        )
                         Spacer(Modifier.height(8.dp))
-                        detail.exercises.forEach { contribution ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(contribution.exerciseName)
-                                Text("${contribution.workingSets} sets")
-                            }
-                        }
+                        Text(
+                            text = "${entry.roundCount} round" + (if (entry.roundCount == 1) "" else "s") +
+                                " · " + entry.workingSets.joinToString("   ") { set ->
+                                    val weight = if (set.weightKg == 0.0) "BW" else {
+                                        "${Units.formatWeightValue(set.weightKg, state.unit)} ${state.unit.label}"
+                                    }
+                                    "$weight × ${set.reps}"
+                                },
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Tap to see history",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
             }
         }
+    }
+}
 
-        // ---------------------------------------------------------- exercise history
+@Composable
+private fun ExerciseHistoryView(
+    state: ProgressUiState,
+    onBack: () -> Unit
+) {
+    val formatter = remember { SimpleDateFormat("MM-dd-yyyy", Locale.getDefault()) }
+    val currentOnBack by rememberUpdatedState(onBack)
+    val swipeThresholdPx = with(LocalDensity.current) { 72.dp.toPx() }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("progress-history")
+            // Swiping either left or right past the threshold returns to the activities list.
+            // Vertical drags are left to the list so scrolling history still works.
+            .pointerInput(Unit) {
+                var totalHorizontalDrag = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { totalHorizontalDrag = 0f },
+                    onHorizontalDrag = { change, dragAmount ->
+                        change.consume()
+                        totalHorizontalDrag += dragAmount
+                    },
+                    onDragCancel = { totalHorizontalDrag = 0f },
+                    onDragEnd = {
+                        if (abs(totalHorizontalDrag) >= swipeThresholdPx) currentOnBack()
+                        totalHorizontalDrag = 0f
+                    }
+                )
+            },
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
         item {
-            Text("Exercise history", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onBack,
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("history-back")
+                ) { Text("‹ Back") }
+                Text(
+                    text = state.selectedExerciseName ?: "Exercise history",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f)
+                )
+            }
         }
 
         item {
-            ExercisePicker(
-                exercises = state.exercises.map { it.id to it.name },
-                selectedId = state.selectedExerciseId,
-                onSelect = onSelectExercise
+            Text(
+                text = "History by date, newest first. Improved sets are highlighted.\n" +
+                    "Swipe left or right to go back to the activities list.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
@@ -147,77 +226,12 @@ fun ProgressScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-        }
-
-        items(state.history, key = { it.sessionId }) { entry ->
-            HistoryCard(entry = entry, unit = state.unit, formatter = formatter)
-        }
-    }
-}
-
-@Composable
-private fun MuscleBar(
-    volume: MuscleVolume,
-    max: Int,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val fraction = (volume.workingSets.toFloat() / max.toFloat()).coerceIn(0f, 1f)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .clickable(onClick = onClick)
-            .padding(vertical = 4.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                volume.muscle.label,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-            )
-            Text("${volume.workingSets}", style = MaterialTheme.typography.bodyMedium)
-        }
-        Spacer(Modifier.height(4.dp))
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(10.dp)
-                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(5.dp))
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(fraction)
-                    .height(10.dp)
-                    .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(5.dp))
-            )
-        }
-    }
-}
-
-@Composable
-private fun ExercisePicker(
-    exercises: List<Pair<String, String>>,
-    selectedId: String?,
-    onSelect: (String) -> Unit
-) {
-    LazyColumn(modifier = Modifier.heightIn(max = 180.dp)) {
-        items(exercises, key = { it.first }) { (id, name) ->
-            Text(
-                text = name,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (id == selectedId) FontWeight.Bold else FontWeight.Normal,
-                color = if (id == selectedId) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 44.dp)
-                    .clickable { onSelect(id) }
-                    .padding(vertical = 10.dp)
-            )
+        } else {
+            // No key here: a history entry is already scoped to one exercise, and a missing
+            // key can never crash the list even if legacy data repeats a session id.
+            items(state.history) { entry ->
+                HistoryCard(entry = entry, unit = state.unit, formatter = formatter)
+            }
         }
     }
 }
@@ -260,21 +274,18 @@ private fun HistoryCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "${index + 1}",
+                        text = "Round ${index + 1}",
                         style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.width(28.dp)
+                        modifier = Modifier.width(70.dp)
                     )
                     Text(
-                        text = "${Units.formatWeightValue(set.weightKg, unit)} ${unit.label} × ${set.reps}",
+                        text = if (set.weightKg == 0.0) {
+                            "BW × ${set.reps}"
+                        } else {
+                            "${Units.formatWeightValue(set.weightKg, unit)} ${unit.label} × ${set.reps}"
+                        },
                         style = MaterialTheme.typography.bodyMedium
                     )
-                    set.rir?.let {
-                        Text(
-                            text = "  RIR $it",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
                     Spacer(Modifier.weight(1f))
                     if (set.moreRepsAtSameWeight) {
                         Text(

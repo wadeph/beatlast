@@ -8,12 +8,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FitnessCenter
-import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -34,9 +32,6 @@ import com.ironlog.app.ui.progress.ProgressScreen
 import com.ironlog.app.ui.progress.ProgressViewModel
 import com.ironlog.app.ui.profile.ProfileScreen
 import com.ironlog.app.ui.profile.ProfileViewModel
-import com.ironlog.app.ui.routines.RoutineDetailScreen
-import com.ironlog.app.ui.routines.RoutinesListScreen
-import com.ironlog.app.ui.routines.RoutinesViewModel
 import com.ironlog.app.ui.theme.IronLogTheme
 import com.ironlog.app.ui.train.TrainScreen
 import com.ironlog.app.ui.train.TrainViewModel
@@ -45,7 +40,6 @@ import com.ironlog.app.ui.workout.WorkoutViewModel
 
 enum class Tab(val label: String) {
     TRAIN("Train"),
-    ROUTINES("Routines"),
     PROGRESS("Progress"),
     ME("Me")
 }
@@ -69,13 +63,11 @@ class MainActivity : ComponentActivity() {
 private fun IronLogRoot(container: AppContainer, appContext: android.content.Context) {
     var tab by remember { mutableStateOf(Tab.TRAIN) }
     var activeSessionId by remember { mutableStateOf<String?>(null) }
-    var openRoutineId by remember { mutableStateOf<String?>(null) }
+    var blockedMessage by remember { mutableStateOf<String?>(null) }
 
     val repository = container.repository
 
     val trainViewModel: TrainViewModel = viewModel(factory = TrainViewModel.factory(repository))
-    val routinesViewModel: RoutinesViewModel =
-        viewModel(factory = RoutinesViewModel.factory(repository))
     val progressViewModel: ProgressViewModel =
         viewModel(factory = ProgressViewModel.factory(repository))
     val profileViewModel: ProfileViewModel = viewModel(
@@ -85,47 +77,43 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
     )
 
     val trainState by trainViewModel.state.collectAsStateWithLifecycle()
-    val routinesState by routinesViewModel.state.collectAsStateWithLifecycle()
     val progressState by progressViewModel.state.collectAsStateWithLifecycle()
     val profileState by profileViewModel.state.collectAsStateWithLifecycle()
 
-    // A workout in progress takes over the whole screen.
-    val sessionId = activeSessionId ?: trainState.inProgress?.id
-    if (sessionId != null && activeSessionId != null) {
+    // The reps page takes over the whole screen while an exercise is open.
+    val sessionId = activeSessionId
+    if (sessionId != null) {
         val workoutViewModel: WorkoutViewModel =
             viewModel(key = "workout-$sessionId", factory = WorkoutViewModel.factory(repository, sessionId))
         val workoutState by workoutViewModel.state.collectAsStateWithLifecycle()
 
         WorkoutScreen(
             state = workoutState,
-            exercises = routinesState.exercises,
             onWeightChange = workoutViewModel::setWeight,
             onRepsChange = workoutViewModel::setReps,
-            onRirChange = workoutViewModel::setRir,
             onCopyPrevious = workoutViewModel::copyPrevious,
-            onCopyAllPrevious = workoutViewModel::copyAllPrevious,
             onComplete = workoutViewModel::completeSet,
             onUndo = workoutViewModel::undoComplete,
-            onAddSet = workoutViewModel::addSet,
-            onDeleteSet = workoutViewModel::deleteSet,
-            onAddExercise = workoutViewModel::addExercise,
-            onSkipExercise = workoutViewModel::skipExercise,
-            onRemoveExercise = workoutViewModel::removeExercise,
+            onAddRound = workoutViewModel::addRound,
+            onDeleteRound = workoutViewModel::deleteRound,
             onAddRest = { workoutViewModel.addRestSeconds(30) },
             onSkipRest = workoutViewModel::skipRest,
             onTickRest = workoutViewModel::tickRest,
             onApplyCue = workoutViewModel::applyCue,
             onDismissCue = workoutViewModel::dismissCue,
-            onFinish = { updateRoutine ->
-                workoutViewModel.finish(updateRoutine)
-                activeSessionId = null
-                progressViewModel.refresh()
+            onDone = {
+                workoutViewModel.finishExercise {
+                    activeSessionId = null
+                    progressViewModel.refresh()
+                }
             },
             onDiscard = {
-                workoutViewModel.discard()
-                activeSessionId = null
+                workoutViewModel.discard {
+                    activeSessionId = null
+                }
             },
-            onBack = { activeSessionId = null }
+            onBack = { activeSessionId = null },
+            onMessageShown = workoutViewModel::clearMessage
         )
         return
     }
@@ -141,14 +129,19 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
                         selected = tab == entry,
                         onClick = {
                             tab = entry
-                            openRoutineId = null
-                            if (entry == Tab.ME) profileViewModel.refreshSummary()
+                            when (entry) {
+                                Tab.ME -> profileViewModel.refreshSummary()
+                                Tab.PROGRESS -> {
+                                    progressViewModel.closeExercise()
+                                    progressViewModel.refresh()
+                                }
+                                Tab.TRAIN -> Unit
+                            }
                         },
                         icon = {
                             Icon(
                                 imageVector = when (entry) {
                                     Tab.TRAIN -> Icons.Default.FitnessCenter
-                                    Tab.ROUTINES -> Icons.Default.List
                                     Tab.PROGRESS -> Icons.Default.ShowChart
                                     Tab.ME -> Icons.Default.Person
                                 },
@@ -163,8 +156,8 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
         }
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
-            when {
-                tab == Tab.ME -> ProfileScreen(
+            when (tab) {
+                Tab.ME -> ProfileScreen(
                     state = profileState,
                     signInIntentProvider = { container.accountManager.signInIntent() },
                     signInResultOf = { container.accountManager.handleSignInResult(it) },
@@ -186,58 +179,29 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
                     onMessageShown = profileViewModel::clearMessage
                 )
 
-                tab == Tab.TRAIN -> TrainScreen(
+                Tab.TRAIN -> TrainScreen(
                     state = trainState,
                     onResume = { activeSessionId = it },
-                    onStartRoutine = { routineId ->
-                        trainViewModel.startRoutine(routineId) { activeSessionId = it }
+                    onOpenExercise = { exerciseId ->
+                        trainViewModel.openExercise(
+                            exerciseId = exerciseId,
+                            onOpened = { activeSessionId = it },
+                            onBlocked = { blockedMessage = it }
+                        )
                     },
-                    onStartEmpty = {
-                        trainViewModel.startEmpty { activeSessionId = it }
-                    },
-                    onOpenSettings = { tab = Tab.ME }
+                    onOpenSettings = { tab = Tab.ME },
+                    blockedMessage = blockedMessage,
+                    onDismissBlocked = { blockedMessage = null },
+                    onResumeBlocked = {
+                        blockedMessage = null
+                        trainState.inProgress?.let { activeSessionId = it.id }
+                    }
                 )
 
-                tab == Tab.ROUTINES -> {
-                    val routineId = openRoutineId
-                    if (routineId == null) {
-                        RoutinesListScreen(
-                            state = routinesState,
-                            onOpen = { id ->
-                                openRoutineId = id
-                                routinesViewModel.openRoutine(id)
-                            },
-                            onCreate = { name ->
-                                routinesViewModel.createRoutine(name) { id ->
-                                    openRoutineId = id
-                                    routinesViewModel.openRoutine(id)
-                                }
-                            }
-                        )
-                    } else {
-                        RoutineDetailScreen(
-                            state = routinesState,
-                            onBack = { openRoutineId = null },
-                            onRename = routinesViewModel::renameRoutine,
-                            onDelete = routinesViewModel::deleteRoutine,
-                            onAddExercise = { routinesViewModel.addExercise(routineId, it) },
-                            onUpdateItem = { item, sets, min, max, rest, inc ->
-                                routinesViewModel.updateItem(item, sets, min, max, rest, inc)
-                            },
-                            onRemoveItem = routinesViewModel::removeItem,
-                            onMoveItem = routinesViewModel::moveItem,
-                            onCreateExercise = { name, muscle, bodyweight ->
-                                routinesViewModel.createCustomExercise(name, muscle, bodyweight)
-                            }
-                        )
-                    }
-                }
-
-                tab == Tab.PROGRESS -> ProgressScreen(
+                Tab.PROGRESS -> ProgressScreen(
                     state = progressState,
-                    onSelectExercise = progressViewModel::selectExercise,
-                    onSelectMuscle = progressViewModel::selectMuscle,
-                    onChangeWeek = progressViewModel::changeWeek
+                    onSelectEntry = progressViewModel::selectExercise,
+                    onBackToList = progressViewModel::closeExercise
                 )
             }
         }

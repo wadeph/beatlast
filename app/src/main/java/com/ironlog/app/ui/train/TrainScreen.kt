@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,38 +15,60 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.ironlog.app.data.db.RoutineEntity
+import com.ironlog.app.data.db.ExerciseEntity
 import com.ironlog.app.data.db.SessionEntity
+import com.ironlog.app.domain.MuscleGroup
 import com.ironlog.app.sync.SyncState
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+
+/** The dropdown categories on the Train tab, in display order. */
+private data class TrainCategory(val label: String, val muscles: Set<MuscleGroup>)
+
+private val TRAIN_CATEGORIES = listOf(
+    TrainCategory("Chest", setOf(MuscleGroup.CHEST)),
+    TrainCategory("Shoulders", setOf(MuscleGroup.SHOULDERS)),
+    TrainCategory("Back", setOf(MuscleGroup.BACK)),
+    TrainCategory(
+        "Arm",
+        setOf(MuscleGroup.BICEPS, MuscleGroup.TRICEPS, MuscleGroup.FOREARMS)
+    )
+)
 
 @Composable
 fun TrainScreen(
     state: TrainUiState,
     onResume: (String) -> Unit,
-    onStartRoutine: (String) -> Unit,
-    onStartEmpty: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenExercise: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+    blockedMessage: String?,
+    onDismissBlocked: () -> Unit,
+    onResumeBlocked: () -> Unit
 ) {
-    val formatter = remember { SimpleDateFormat("EEE d MMM, HH:mm", Locale.getDefault()) }
+    // Only one dropdown is open at a time so the screen stays easy to scan.
+    var expandedCategory by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -54,7 +78,11 @@ fun TrainScreen(
         // Resume workout gets the most prominent position whenever a session is running.
         state.inProgress?.let { session ->
             item {
-                ResumeCard(session = session, onResume = { onResume(session.id) })
+                ResumeCard(
+                    session = session,
+                    exerciseName = state.inProgressExerciseName,
+                    onResume = { onResume(session.id) }
+                )
             }
         }
 
@@ -64,51 +92,125 @@ fun TrainScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Routines", style = MaterialTheme.typography.titleLarge)
+                Text("Train", style = MaterialTheme.typography.titleLarge)
                 SyncBadge(state.syncState, onClick = onOpenSettings)
             }
         }
 
-        if (state.routines.isEmpty()) {
-            item {
-                Text(
-                    "No routines yet. Create one in the Routines tab.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        items(state.routines, key = { it.id }) { routine ->
-            RoutineCard(
-                routine = routine,
-                enabled = state.inProgress == null,
-                onStart = { onStartRoutine(routine.id) }
+        item {
+            Text(
+                "Pick a muscle group, then tap an exercise to record today's rounds.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
-        item {
-            OutlinedButton(
-                onClick = onStartEmpty,
-                enabled = state.inProgress == null,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
-            ) { Text("Start an empty workout") }
-        }
-
-        if (state.recentSessions.isNotEmpty()) {
-            item {
-                Spacer(Modifier.height(8.dp))
-                Text("Recent workouts", style = MaterialTheme.typography.titleMedium)
+        TRAIN_CATEGORIES.forEach { category ->
+            val label = category.label
+            val exercises = state.exercises
+                .filter { MuscleGroup.fromName(it.primaryMuscle) in category.muscles }
+                .sortedBy { it.name }
+            item(key = "dropdown-$label") {
+                ExerciseDropdown(
+                    label = label,
+                    exercises = exercises,
+                    expanded = expandedCategory == label,
+                    onToggle = {
+                        expandedCategory = if (expandedCategory == label) null else label
+                    },
+                    onPick = onOpenExercise
+                )
             }
-            items(state.recentSessions, key = { it.id }) { session ->
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(14.dp)) {
-                        Text(session.routineName, style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            formatter.format(Date(session.startedAt)),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+        }
+    }
+
+    if (blockedMessage != null) {
+        AlertDialog(
+            onDismissRequest = onDismissBlocked,
+            title = { Text("Exercise in progress") },
+            text = {
+                Text("Finish or discard $blockedMessage before starting another exercise.")
+            },
+            confirmButton = {
+                TextButton(onClick = onResumeBlocked) { Text("Resume") }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissBlocked) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ExerciseDropdown(
+    label: String,
+    exercises: List<ExerciseEntity>,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onPick: (String) -> Unit
+) {
+    val tag = label.lowercase()
+    Card(
+        modifier = Modifier.fillMaxWidth().testTag("dropdown-$tag"),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 64.dp)
+                    .clickable(onClick = onToggle)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "${exercises.size} exercises",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse $label" else "Expand $label",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider()
+                if (exercises.isEmpty()) {
+                    Text(
+                        text = "No exercises in this category yet.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                } else {
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp)
+                            .testTag("exercises-$tag"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        exercises.forEach { exercise ->
+                            OutlinedButton(
+                                onClick = { onPick(exercise.id) },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("exercise-${exercise.id}")
+                            ) {
+                                Text(exercise.name)
+                            }
+                        }
                     }
                 }
             }
@@ -117,7 +219,11 @@ fun TrainScreen(
 }
 
 @Composable
-private fun ResumeCard(session: SessionEntity, onResume: () -> Unit) {
+private fun ResumeCard(
+    session: SessionEntity,
+    exerciseName: String?,
+    onResume: () -> Unit
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -133,7 +239,7 @@ private fun ResumeCard(session: SessionEntity, onResume: () -> Unit) {
         )
         Spacer(Modifier.height(4.dp))
         Text(
-            text = session.routineName,
+            text = exerciseName ?: session.routineName,
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.9f)
         )
@@ -149,43 +255,6 @@ private fun ResumeCard(session: SessionEntity, onResume: () -> Unit) {
                 text = "Tap to continue where you left off",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
-            )
-        }
-    }
-}
-
-@Composable
-private fun RoutineCard(
-    routine: RoutineEntity,
-    enabled: Boolean,
-    onStart: () -> Unit
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(enabled = enabled, onClick = onStart)
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(routine.name, style = MaterialTheme.typography.titleMedium)
-                if (routine.notes.isNotBlank()) {
-                    Text(
-                        routine.notes,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            Text(
-                text = if (enabled) "Start" else "Session running",
-                style = MaterialTheme.typography.labelLarge,
-                color = if (enabled) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
