@@ -1,5 +1,6 @@
 package com.ironlog.app.ui.workout
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -90,9 +91,12 @@ fun WorkoutScreen(
     val snackbar = remember { SnackbarHostState() }
     var showDiscardDialog by remember { mutableStateOf(false) }
 
+    // Hardware/gesture Back behaves like the X button (restores unsaved edits in Edit mode).
+    BackHandler { onBack() }
+
     // Rest countdown ticks from the persisted end time, so it stays correct after the app
     // was backgrounded or the process was killed.
-    LaunchedEffect(state.restRemainingMillis > 0) {
+    LaunchedEffect(!state.isEditingFinished && state.restRemainingMillis > 0) {
         while (state.restRemainingMillis > 0) {
             delay(500)
             onTickRest()
@@ -135,7 +139,13 @@ fun WorkoutScreen(
                             if (state.muscleLabel.isNotBlank()) append(state.muscleLabel)
                             if (state.session != null) {
                                 if (isNotEmpty()) append(" · ")
-                                append(if (state.session.restEndsAt != null) "Resting" else "In progress")
+                                append(
+                                    when {
+                                        state.isEditingFinished -> "Editing"
+                                        state.session.restEndsAt != null -> "Resting"
+                                        else -> "In progress"
+                                    }
+                                )
                             }
                         }
                         if (subtitle.isNotBlank()) {
@@ -153,8 +163,10 @@ fun WorkoutScreen(
                     }
                 },
                 actions = {
-                    TextButton(onClick = { showDiscardDialog = true }) {
-                        Text("Discard")
+                    if (!state.isEditingFinished) {
+                        TextButton(onClick = { showDiscardDialog = true }) {
+                            Text("Discard")
+                        }
                     }
                 }
             )
@@ -162,7 +174,7 @@ fun WorkoutScreen(
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
 
-            if (state.restRemainingMillis > 0) {
+            if (!state.isEditingFinished && state.restRemainingMillis > 0) {
                 RestTimerBar(
                     remainingMillis = state.restRemainingMillis,
                     totalSeconds = state.restTotalSeconds,
@@ -189,7 +201,8 @@ fun WorkoutScreen(
                         onAddRound = onAddRound,
                         onDeleteRound = onDeleteRound,
                         onApplyCue = onApplyCue,
-                        onDismissCue = onDismissCue
+                        onDismissCue = onDismissCue,
+                        isEditingFinished = state.isEditingFinished
                     )
                 }
             }
@@ -203,7 +216,7 @@ fun WorkoutScreen(
                         .padding(12.dp)
                         .heightIn(min = 56.dp)
                         .testTag("done-exercise")
-                ) { Text("Done") }
+                ) { Text(if (state.isEditingFinished) "Save" else "Done") }
             }
         }
     }
@@ -285,7 +298,8 @@ private fun RoundsCard(
     onAddRound: (String) -> Unit,
     onDeleteRound: (String) -> Unit,
     onApplyCue: (String, ProgressionCue) -> Unit,
-    onDismissCue: (String) -> Unit
+    onDismissCue: (String) -> Unit,
+    isEditingFinished: Boolean = false
 ) {
     val se = block.sessionExercise
 
@@ -327,7 +341,8 @@ private fun RoundsCard(
                     onCopyPrevious = onCopyPrevious,
                     onComplete = onComplete,
                     onUndo = onUndo,
-                    onDeleteRound = onDeleteRound
+                    onDeleteRound = onDeleteRound,
+                    isEditingFinished = isEditingFinished
                 )
             }
 
@@ -359,10 +374,12 @@ private fun RoundRow(
     onCopyPrevious: (String, SetSnapshot) -> Unit,
     onComplete: (String) -> Unit,
     onUndo: (String) -> Unit,
-    onDeleteRound: (String) -> Unit
+    onDeleteRound: (String) -> Unit,
+    isEditingFinished: Boolean = false
 ) {
     val set = row.set
     val previous = row.previous
+    val fieldsEnabled = isEditingFinished || !set.completed
 
     Column(
         modifier = Modifier
@@ -385,7 +402,7 @@ private fun RoundRow(
                 modifier = Modifier
                     .weight(1.1f)
                     .heightIn(min = 56.dp)
-                    .clickable(enabled = previous != null && !set.completed) {
+                    .clickable(enabled = previous != null && fieldsEnabled) {
                         previous?.let { onCopyPrevious(set.id, it) }
                     }
                     .padding(top = 4.dp)
@@ -428,7 +445,7 @@ private fun RoundRow(
                 onValueChange = { onWeightChange(set.id, it) },
                 label = if (isBodyweight && set.weightKg == 0.0) "BW" else unit.label,
                 step = if (unit == WeightUnit.KG) 2.5 else 5.0,
-                enabled = !set.completed,
+                enabled = fieldsEnabled,
                 modifier = Modifier.weight(1f)
             )
             NumberStepper(
@@ -437,7 +454,7 @@ private fun RoundRow(
                 label = "reps",
                 step = 1.0,
                 allowDecimal = false,
-                enabled = !set.completed,
+                enabled = fieldsEnabled,
                 modifier = Modifier.weight(1f)
             )
 

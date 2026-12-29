@@ -471,4 +471,119 @@ class MainFlowTest {
         assertEquals(10, previous.forRow(SetType.WORKING, 0)!!.reps)
         assertEquals(8, previous.forRow(SetType.WORKING, 2)!!.reps)
     }
+
+    @Test
+    fun deleteFinishedEntryRemovesItFromHistoryAndWritesSyncTombstones() = runBlocking {
+        val older = device.repository.startExerciseSession("builtin:bench-press")
+        val olderSet = device.repository.sessionSets(older).single()
+        device.repository.updateSetValues(olderSet.id, 80.0, 10, null)
+        assertTrue(device.repository.finishExerciseSession(older))
+
+        val newer = device.repository.startExerciseSession("builtin:bench-press")
+        val newerSe = device.repository.sessionExercises(newer).single()
+        device.repository.addSet(newerSe.id, SetType.WORKING)
+        val newerSets = device.repository.sessionSets(newer).sortedBy { it.position }
+        device.repository.updateSetValues(newerSets[0].id, 85.0, 8, null)
+        device.repository.updateSetValues(newerSets[1].id, 85.0, 7, null)
+        assertTrue(device.repository.finishExerciseSession(newer))
+
+        device.repository.deleteFinishedEntry(newer)
+
+        // Only the older entry remains in history and no session became in-progress.
+        assertNull(device.repository.inProgressSession())
+        val history = device.repository.exerciseHistory()
+        assertEquals(listOf(older), history.map { it.sessionId })
+
+        // Tombstones exist for session, session exercise and sets (for sync propagation).
+        val backup = device.repository.exportBackup()
+        assertTrue(backup.sessions.first { it.id == newer }.sync.deleted)
+        assertTrue(backup.sessionExercises.filter { it.sessionId == newer }.all { it.sync.deleted })
+        assertTrue(backup.sets.filter { it.sessionId == newer }.all { it.sync.deleted })
+        // Older entry untouched.
+        assertFalse(backup.sessions.first { it.id == older }.sync.deleted)
+    }
+
+    @Test
+    fun saveEditedSessionUpdatesRoundsAndKeepsOriginalDate() = runBlocking {
+        val sessionId = device.repository.startExerciseSession("builtin:bench-press")
+        val se = device.repository.sessionExercises(sessionId).single()
+        device.repository.addSet(se.id, SetType.WORKING)
+        val sets = device.repository.sessionSets(sessionId).sortedBy { it.position }
+        device.repository.updateSetValues(sets[0].id, 80.0, 10, null)
+        device.repository.updateSetValues(sets[1].id, 80.0, 8, null)
+        assertTrue(device.repository.finishExerciseSession(sessionId))
+        val originalSession = device.repository.observeInProgressSessionOnce(sessionId)!!
+        val originalFinishedAt = originalSession.finishedAt!!
+
+        // Simulate Edit page: change round 1, clear round 2's reps, add one filled and one blank round.
+        device.repository.updateSetWeight(sets[0].id, 92.5)
+        device.repository.updateSetReps(sets[0].id, 12)
+        device.repository.updateSetReps(sets[1].id, 0)
+        device.repository.addSet(se.id, SetType.WORKING)
+        device.repository.addSet(se.id, SetType.WORKING)
+        val nowSets = device.repository.sessionSets(sessionId).sortedBy { it.position }
+        val filledNew = nowSets.first { it.id != sets[0].id && it.id != sets[1].id }
+        device.repository.updateSetValues(filledNew.id, 100.0, 5, null)
+
+        assertTrue(device.repository.saveEditedSession(sessionId))
+
+        val savedSession = device.repository.observeInProgressSessionOnce(sessionId)!!
+        assertEquals("Original finish date must not change", originalFinishedAt, savedSession.finishedAt)
+        assertEquals(originalSession.startedAt, savedSession.startedAt)
+        assertNull("Edited entry never becomes an in-progress session", device.repository.inProgressSession())
+
+        val logged = device.repository.exerciseHistory().single()
+        assertEquals(listOf(0, 1), logged.workingSets.map { it.position })
+        assertEquals(listOf(12, 5), logged.workingSets.map { it.reps })
+        assertEquals(listOf(92.5, 100.0), logged.workingSets.map { it.weightKg })
+        assertTrue(logged.workingSets.all { it.completed })
+
+        // Blank rounds were tombstoned, not left in history.
+        val backup = device.repository.exportBackup()
+        val blankIds = nowSets.map { it.id }.filter { id ->
+            logged.workingSets.none { it.id == id }
+        }
+        assertTrue(blankIds.isNotEmpty())
+        assertTrue(backup.sets.filter { it.id in blankIds }.all { it.sync.deleted })
+
+        // Saving with all reps cleared fails and leaves the entry intact.
+        logged.workingSets.forEach { device.repository.updateSetReps(it.id, 0) }
+        assertFalse(device.repository.saveEditedSession(sessionId))
+    }
+
+    @Test
+    fun restoreSessionSnapshotDiscardsUnsavedEditsOnCancel() = runBlocking {
+        val sessionId = device.repository.startExerciseSession("builtin:bench-press")
+        val se = device.repository.sessionExercises(sessionId).single()
+        device.repository.addSet(se.id, SetType.WORKING)
+        val sets = device.repository.sessionSets(sessionId).sortedBy { it.position }
+        device.repository.updateSetValues(sets[0].id, 80.0, 10, null)
+        device.repository.updateSetValues(sets[1].id, 80.0, 8, null)
+        assertTrue(device.repository.finishExerciseSession(sessionId))
+
+        val originalSession = device.repository.observeInProgressSessionOnce(sessionId)!!
+        val originalSets = device.repository.sessionSets(sessionId)
+
+        // Unsaved changes: edit weight/reps, remove round 2, add round 3 with values.
+        device.repository.updateSetWeight(sets[0].id, 120.0)
+        device.repository.updateSetReps(sets[0].id, 4)
+        device.repository.deleteSetById(sets[1].id)
+        device.repository.addSet(se.id, SetType.WORKING)
+        val added = device.repository.sessionSets(sessionId).first { it.id !in sets.map { s -> s.id } }
+        device.repository.updateSetValues(added.id, 60.0, 15, null)
+
+        // User taps X / Cancel without saving.
+        device.repository.restoreSessionSnapshot(sessionId, originalSession, originalSets)
+
+        val afterSession = device.repository.observeInProgressSessionOnce(sessionId)!!
+        assertEquals(originalSession.finishedAt, afterSession.finishedAt)
+        val restored = device.repository.sessionSets(sessionId).sortedBy { it.position }
+        assertEquals(sets.map { it.id }, restored.map { it.id })
+        assertEquals(listOf(80.0, 80.0), restored.map { it.weightKg })
+        assertEquals(listOf(10, 8), restored.map { it.reps })
+        assertTrue(restored.all { it.completed })
+        assertNull(device.repository.inProgressSession())
+        // Added round 3 is tombstoned rather than hard-deleted.
+        assertTrue(device.repository.exportBackup().sets.first { it.id == added.id }.sync.deleted)
+    }
 }

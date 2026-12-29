@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** One round in the reps page: today's set plus the previous session's result. */
 data class SetRow(
@@ -45,7 +47,9 @@ data class WorkoutUiState(
     val restExerciseName: String? = null,
     val lastCompletedSetId: String? = null,
     val message: String? = null,
-    val loading: Boolean = true
+    val loading: Boolean = true,
+    /** True when opened from Progress -> long-press -> Edit on an already finished entry. */
+    val isEditingFinished: Boolean = false
 ) {
     val exerciseName: String
         get() = blocks.firstOrNull()?.sessionExercise?.exerciseName
@@ -75,6 +79,14 @@ class WorkoutViewModel(
 
     private val dismissedCues = MutableStateFlow<Set<String>>(emptySet())
 
+    // Serialises keystroke writes with Save/Cancel so a save can never read pre-keystroke values.
+    private val writeMutex = Mutex()
+
+    // Snapshot taken once when opening an already finished entry; restored if cancelled.
+    private var originalSessionSnapshot: SessionEntity? = null
+    private var originalSetsSnapshot: List<SetEntity>? = null
+    private var closing = false
+
     init {
         viewModelScope.launch {
             combine(
@@ -96,6 +108,11 @@ class WorkoutViewModel(
             _state.value = _state.value.copy(session = null, loading = false)
             return
         }
+        val isEditingFinished = session.finishedAt != null
+        if (isEditingFinished && originalSetsSnapshot == null) {
+            originalSessionSnapshot = session
+            originalSetsSnapshot = repository.sessionSets(sessionId)
+        }
         val sessionExercises = repository.sessionExercises(sessionId)
         val allSets = repository.sessionSets(sessionId)
         val prefs = repository.prefs()
@@ -106,7 +123,7 @@ class WorkoutViewModel(
             val previous = repository.previousResults(se.exerciseId, sessionId)
             val rows = buildRows(sets, previous)
             val lastSession = repository.lastFinishedSnapshot(se.exerciseId, sessionId)
-            val cue = if (prefs.progressionCueEnabled && !se.skipped) {
+            val cue = if (prefs.progressionCueEnabled && !se.skipped && !isEditingFinished) {
                 // Without a routine the most recent session defines the working set count,
                 // while the rep range (8-12) and increment come from the exercise defaults.
                 Progression.evaluate(
@@ -132,7 +149,8 @@ class WorkoutViewModel(
             session = session,
             blocks = blocks,
             unit = unit,
-            loading = false
+            loading = false,
+            isEditingFinished = isEditingFinished
         )
         updateRest(session)
     }
@@ -171,13 +189,15 @@ class WorkoutViewModel(
         val display = displayValue.toDoubleOrNull() ?: 0.0
         val kg = Units.toKg(display, unit)
         viewModelScope.launch {
-            repository.updateSetWeight(setId, kg)
+            writeMutex.withLock { repository.updateSetWeight(setId, kg) }
         }
     }
 
     fun setReps(setId: String, reps: String) {
         val value = reps.toIntOrNull() ?: 0
-        viewModelScope.launch { repository.updateSetReps(setId, value) }
+        viewModelScope.launch {
+            writeMutex.withLock { repository.updateSetReps(setId, value) }
+        }
     }
 
     /** Copies a previous result into today's round so it can be adjusted before completing. */
@@ -288,6 +308,41 @@ class WorkoutViewModel(
         viewModelScope.launch {
             repository.discardSession(sessionId)
             onDiscarded()
+        }
+    }
+
+    /** Saves edits to an existing finished entry and returns to the Progress detail. */
+    fun saveEdited(onSaved: () -> Unit) {
+        if (closing) return
+        viewModelScope.launch {
+            val saved = writeMutex.withLock { repository.saveEditedSession(sessionId) }
+            if (saved) {
+                closing = true
+                onSaved()
+            } else {
+                _state.value = _state.value.copy(
+                    message = "Enter reps for at least one round before saving."
+                )
+            }
+        }
+    }
+
+    /**
+     * Closes the page via X or Back. On a finished-entry edit this discards unsaved edits
+     * back to the opening snapshot; on a new in-progress exercise it leaves logging intact.
+     */
+    fun close(onClosed: () -> Unit) {
+        if (closing) return
+        closing = true
+        val snapshotSession = originalSessionSnapshot
+        val snapshotSets = originalSetsSnapshot
+        viewModelScope.launch {
+            if (_state.value.isEditingFinished && snapshotSession != null && snapshotSets != null) {
+                writeMutex.withLock {
+                    repository.restoreSessionSnapshot(sessionId, snapshotSession, snapshotSets)
+                }
+            }
+            onClosed()
         }
     }
 

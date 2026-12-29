@@ -3,9 +3,11 @@ package com.ironlog.app
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FitnessCenter
 import androidx.compose.material.icons.filled.Person
@@ -18,13 +20,18 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ironlog.app.data.BackupFile
 import com.ironlog.app.sync.SyncJson
@@ -44,6 +51,31 @@ enum class Tab(val label: String) {
     ME("Me")
 }
 
+/**
+ * Swipeable container for the three bottom tabs, in the same order as [Tab.entries].
+ *
+ * [userScrollEnabled] is turned off while the user is inside an activity's history detail so
+ * edge-to-center swipes there go back to the activity list rather than switching tabs.
+ */
+@Composable
+internal fun TabSwipePager(
+    pagerState: PagerState,
+    userScrollEnabled: Boolean,
+    modifier: Modifier = Modifier,
+    pageContent: @Composable (Tab) -> Unit
+) {
+    HorizontalPager(
+        state = pagerState,
+        userScrollEnabled = userScrollEnabled,
+        modifier = modifier
+            .fillMaxSize()
+            .testTag("tab-pager"),
+        key = { page -> Tab.entries[page].name }
+    ) { page ->
+        pageContent(Tab.entries[page])
+    }
+}
+
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -61,9 +93,21 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun IronLogRoot(container: AppContainer, appContext: android.content.Context) {
-    var tab by remember { mutableStateOf(Tab.TRAIN) }
+    val pagerState = rememberPagerState(
+        initialPage = Tab.TRAIN.ordinal,
+        pageCount = { Tab.entries.size }
+    )
+    val scope = rememberCoroutineScope()
+    val tab = Tab.entries[pagerState.currentPage]
     var activeSessionId by remember { mutableStateOf<String?>(null) }
+    // Incremented on every open so editing the same history entry twice gets a fresh ViewModel.
+    var sessionOpenSeq by remember { mutableStateOf(0) }
     var blockedMessage by remember { mutableStateOf<String?>(null) }
+
+    fun openSession(id: String) {
+        sessionOpenSeq += 1
+        activeSessionId = id
+    }
 
     val repository = container.repository
 
@@ -80,11 +124,31 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
     val progressState by progressViewModel.state.collectAsStateWithLifecycle()
     val profileState by profileViewModel.state.collectAsStateWithLifecycle()
 
+    fun onTabEntered(entry: Tab) {
+        // Never leave an activity detail open in the background Progress page.
+        progressViewModel.closeExercise()
+        when (entry) {
+            Tab.ME -> profileViewModel.refreshSummary()
+            Tab.PROGRESS -> progressViewModel.refresh()
+            Tab.TRAIN -> Unit
+        }
+    }
+
+    // Kept alive across full-screen reps/edit pages (placed above their early return), so
+    // returning from Edit does not re-fire the tab-enter action and close the detail.
+    LaunchedEffect(Unit) {
+        snapshotFlow { pagerState.settledPage }
+            .distinctUntilChanged()
+            .collect { page -> onTabEntered(Tab.entries[page]) }
+    }
+
     // The reps page takes over the whole screen while an exercise is open.
     val sessionId = activeSessionId
     if (sessionId != null) {
-        val workoutViewModel: WorkoutViewModel =
-            viewModel(key = "workout-$sessionId", factory = WorkoutViewModel.factory(repository, sessionId))
+        val workoutViewModel: WorkoutViewModel = viewModel(
+            key = "workout-$sessionId-$sessionOpenSeq",
+            factory = WorkoutViewModel.factory(repository, sessionId)
+        )
         val workoutState by workoutViewModel.state.collectAsStateWithLifecycle()
 
         WorkoutScreen(
@@ -102,17 +166,31 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
             onApplyCue = workoutViewModel::applyCue,
             onDismissCue = workoutViewModel::dismissCue,
             onDone = {
-                workoutViewModel.finishExercise {
-                    activeSessionId = null
-                    progressViewModel.refresh()
+                if (workoutState.isEditingFinished) {
+                    workoutViewModel.saveEdited {
+                        activeSessionId = null
+                        progressViewModel.refresh()
+                        profileViewModel.refreshSummary()
+                    }
+                } else {
+                    workoutViewModel.finishExercise {
+                        activeSessionId = null
+                        progressViewModel.refresh()
+                    }
                 }
             },
             onDiscard = {
                 workoutViewModel.discard {
                     activeSessionId = null
+                    progressViewModel.refresh()
                 }
             },
-            onBack = { activeSessionId = null },
+            onBack = {
+                workoutViewModel.close {
+                    activeSessionId = null
+                    progressViewModel.refresh()
+                }
+            },
             onMessageShown = workoutViewModel::clearMessage
         )
         return
@@ -128,14 +206,10 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
                     NavigationBarItem(
                         selected = tab == entry,
                         onClick = {
-                            tab = entry
-                            when (entry) {
-                                Tab.ME -> profileViewModel.refreshSummary()
-                                Tab.PROGRESS -> {
-                                    progressViewModel.closeExercise()
-                                    progressViewModel.refresh()
-                                }
-                                Tab.TRAIN -> Unit
+                            if (pagerState.currentPage == entry.ordinal) {
+                                onTabEntered(entry)
+                            } else {
+                                scope.launch { pagerState.animateScrollToPage(entry.ordinal) }
                             }
                         },
                         icon = {
@@ -155,8 +229,15 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
             }
         }
     ) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize()) {
-            when (tab) {
+        // Inside an activity's detail page, horizontal swipes belong to the detail back
+        // gesture (and system back), not to switching tabs.
+        val inProgressDetail = tab == Tab.PROGRESS && progressState.selectedExerciseId != null
+        TabSwipePager(
+            pagerState = pagerState,
+            userScrollEnabled = !inProgressDetail,
+            modifier = Modifier.padding(padding)
+        ) { pageTab ->
+            when (pageTab) {
                 Tab.ME -> ProfileScreen(
                     state = profileState,
                     signInIntentProvider = { container.accountManager.signInIntent() },
@@ -181,27 +262,34 @@ private fun IronLogRoot(container: AppContainer, appContext: android.content.Con
 
                 Tab.TRAIN -> TrainScreen(
                     state = trainState,
-                    onResume = { activeSessionId = it },
+                    onResume = { openSession(it) },
                     onOpenExercise = { exerciseId ->
                         trainViewModel.openExercise(
                             exerciseId = exerciseId,
-                            onOpened = { activeSessionId = it },
+                            onOpened = { openSession(it) },
                             onBlocked = { blockedMessage = it }
                         )
                     },
-                    onOpenSettings = { tab = Tab.ME },
+                    onOpenSettings = {
+                        scope.launch { pagerState.animateScrollToPage(Tab.ME.ordinal) }
+                    },
                     blockedMessage = blockedMessage,
                     onDismissBlocked = { blockedMessage = null },
                     onResumeBlocked = {
                         blockedMessage = null
-                        trainState.inProgress?.let { activeSessionId = it.id }
+                        trainState.inProgress?.let { openSession(it.id) }
                     }
                 )
 
                 Tab.PROGRESS -> ProgressScreen(
                     state = progressState,
                     onSelectEntry = progressViewModel::selectExercise,
-                    onBackToList = progressViewModel::closeExercise
+                    onBackToList = progressViewModel::closeExercise,
+                    onEditHistoryEntry = { sessionId -> openSession(sessionId) },
+                    onDeleteHistoryEntry = { sessionId ->
+                        progressViewModel.deleteEntry(sessionId)
+                        profileViewModel.refreshSummary()
+                    }
                 )
             }
         }

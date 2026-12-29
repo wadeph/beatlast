@@ -1,9 +1,12 @@
 package com.ironlog.app.ui.progress
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,17 +19,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -39,22 +48,28 @@ import com.ironlog.app.domain.WeightUnit
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
 
 /**
  * Progress tab.
  *
- * Starts empty. Each finished exercise appears at the top of the list; tapping it opens
- * that exercise's history by date.
+ * Starts empty. Each activity appears once as its own bar; tapping a bar opens that
+ * activity's dated entries, and only those entries are listed inside it.
  */
 @Composable
 fun ProgressScreen(
     state: ProgressUiState,
     onSelectEntry: (String, String) -> Unit,
-    onBackToList: () -> Unit
+    onBackToList: () -> Unit,
+    onEditHistoryEntry: (String) -> Unit = {},
+    onDeleteHistoryEntry: (String) -> Unit = {}
 ) {
     if (state.selectedExerciseId != null) {
-        ExerciseHistoryView(state = state, onBack = onBackToList)
+        ExerciseHistoryView(
+            state = state,
+            onBack = onBackToList,
+            onEditEntry = onEditHistoryEntry,
+            onDeleteEntry = onDeleteHistoryEntry
+        )
     } else {
         FinishedExerciseList(state = state, onSelectEntry = onSelectEntry)
     }
@@ -97,7 +112,7 @@ private fun FinishedExerciseList(
                         Spacer(Modifier.height(6.dp))
                         Text(
                             "Finish an exercise on the Train tab and it will appear here at the " +
-                                "top. Tap it to see its history.",
+                                "top. Each activity appears once; tap it to see its entries.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -148,7 +163,9 @@ private fun FinishedExerciseList(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Tap to see history",
+                            text = "${entry.sessionCount} " +
+                                (if (entry.sessionCount == 1) "entry" else "entries") +
+                                " · Tap to see all",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -162,29 +179,49 @@ private fun FinishedExerciseList(
 @Composable
 private fun ExerciseHistoryView(
     state: ProgressUiState,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onEditEntry: (String) -> Unit,
+    onDeleteEntry: (String) -> Unit
 ) {
+    // With gesture navigation the OS claims the outermost left/right edge and fires a
+    // system Back event. Route that back to the activities list instead of closing the app.
+    BackHandler { onBack() }
+
+    var menuEntry by remember { mutableStateOf<HistoryEntry?>(null) }
+
     val formatter = remember { SimpleDateFormat("MM-dd-yyyy", Locale.getDefault()) }
     val currentOnBack by rememberUpdatedState(onBack)
+    val edgeZonePx = with(LocalDensity.current) { 48.dp.toPx() }
     val swipeThresholdPx = with(LocalDensity.current) { 72.dp.toPx() }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .testTag("progress-history")
-            // Swiping either left or right past the threshold returns to the activities list.
-            // Vertical drags are left to the list so scrolling history still works.
+            // Only swipes starting on the left/right screen edge and moving inward toward
+            // the center return to the activities list. Swipes in the middle do not.
+            // Vertical drags are left to the list so scrolling entries still works.
             .pointerInput(Unit) {
+                var startOffset = Offset.Zero
                 var totalHorizontalDrag = 0f
                 detectHorizontalDragGestures(
-                    onDragStart = { totalHorizontalDrag = 0f },
+                    onDragStart = { offset ->
+                        startOffset = offset
+                        totalHorizontalDrag = 0f
+                    },
                     onHorizontalDrag = { change, dragAmount ->
                         change.consume()
                         totalHorizontalDrag += dragAmount
                     },
                     onDragCancel = { totalHorizontalDrag = 0f },
                     onDragEnd = {
-                        if (abs(totalHorizontalDrag) >= swipeThresholdPx) currentOnBack()
+                        val startedOnLeftEdge = startOffset.x <= edgeZonePx
+                        val startedOnRightEdge = startOffset.x >= size.width.toFloat() - edgeZonePx
+                        val leftEdgeToCenter = startedOnLeftEdge &&
+                            totalHorizontalDrag >= swipeThresholdPx
+                        val rightEdgeToCenter = startedOnRightEdge &&
+                            totalHorizontalDrag <= -swipeThresholdPx
+                        if (leftEdgeToCenter || rightEdgeToCenter) currentOnBack()
                         totalHorizontalDrag = 0f
                     }
                 )
@@ -211,8 +248,9 @@ private fun ExerciseHistoryView(
 
         item {
             Text(
-                text = "History by date, newest first. Improved sets are highlighted.\n" +
-                    "Swipe left or right to go back to the activities list.",
+                text = "Entries by date, newest first. Improved sets are highlighted.\n" +
+                    "Long-press an entry for Edit, Delete or Cancel.\n" +
+                    "Swipe in from the left or right screen edge toward the center to go back.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -229,8 +267,50 @@ private fun ExerciseHistoryView(
         } else {
             // No key here: a history entry is already scoped to one exercise, and a missing
             // key can never crash the list even if legacy data repeats a session id.
-            items(state.history) { entry ->
-                HistoryCard(entry = entry, unit = state.unit, formatter = formatter)
+            itemsIndexed(state.history) { index, entry ->
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    HistoryCard(
+                        entry = entry,
+                        unit = state.unit,
+                        formatter = formatter,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pointerInput(entry.sessionId) {
+                                detectTapGestures(
+                                    onLongPress = { menuEntry = entry }
+                                )
+                            }
+                            .testTag("history-card-$index")
+                    )
+                    DropdownMenu(
+                        expanded = menuEntry?.let { it === entry } == true,
+                        onDismissRequest = { menuEntry = null }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Edit") },
+                            onClick = {
+                                val targetId = entry.sessionId
+                                menuEntry = null
+                                onEditEntry(targetId)
+                            },
+                            modifier = Modifier.testTag("history-menu-edit")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete") },
+                            onClick = {
+                                val targetId = entry.sessionId
+                                menuEntry = null
+                                onDeleteEntry(targetId)
+                            },
+                            modifier = Modifier.testTag("history-menu-delete")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Cancel") },
+                            onClick = { menuEntry = null },
+                            modifier = Modifier.testTag("history-menu-cancel")
+                        )
+                    }
+                }
             }
         }
     }
@@ -240,9 +320,10 @@ private fun ExerciseHistoryView(
 private fun HistoryCard(
     entry: HistoryEntry,
     unit: WeightUnit,
-    formatter: SimpleDateFormat
+    formatter: SimpleDateFormat,
+    modifier: Modifier = Modifier
 ) {
-    Card(Modifier.fillMaxWidth()) {
+    Card(modifier) {
         Column(Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),

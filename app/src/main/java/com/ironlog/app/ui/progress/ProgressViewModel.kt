@@ -23,8 +23,8 @@ data class ProgressUiState(
 )
 
 /**
- * Backs the Progress tab: a list of finished exercises, newest first, and the history of
- * whichever exercise the user taps.
+ * Backs the Progress tab: one bar per activity (most recently trained first), and the dated
+ * entries of whichever activity the user taps, shown only inside that activity.
  */
 class ProgressViewModel(private val repository: WorkoutRepository) : ViewModel() {
 
@@ -75,6 +75,20 @@ class ProgressViewModel(private val repository: WorkoutRepository) : ViewModel()
 
     fun refresh() {
         viewModelScope.launch { reload() }
+    }
+
+    /**
+     * Deletes one dated entry from the long-press menu. Stays inside the activity if other
+     * entries remain; returns to the activities list when that was the last one.
+     */
+    fun deleteEntry(sessionId: String) {
+        viewModelScope.launch {
+            repository.deleteFinishedEntry(sessionId)
+            reload()
+            if (_state.value.selectedExerciseId != null && _state.value.history.isEmpty()) {
+                closeExercise()
+            }
+        }
     }
 
     companion object {

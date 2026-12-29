@@ -17,12 +17,13 @@ class FinishedExerciseEntriesTest {
         reps: Int,
         startedAt: Long,
         skipped: Boolean = false,
-        completed: Boolean = true
+        completed: Boolean = true,
+        name: String = "Name $exerciseId"
     ) = ExerciseSessionSnapshot(
         sessionId = sessionId,
         sessionStartedAt = startedAt,
         exerciseId = exerciseId,
-        exerciseName = "Name $exerciseId",
+        exerciseName = name,
         muscle = muscle,
         skipped = skipped,
         sets = listOf(
@@ -39,33 +40,58 @@ class FinishedExerciseEntriesTest {
     )
 
     @Test
-    fun legacySessionWithSeveralExercisesProducesUniqueRowIds() {
-        // Version 1.0.6 stored a whole routine inside one session: several exercises share
-        // one session id. The Progress list must still give every row a unique key.
+    fun repeatedSessionsOfSameActivityProduceOneBarWithoutDuplicates() {
         val snapshots = listOf(
-            snapshot("session-1", "builtin:bench-press", MuscleGroup.CHEST, 10, 1_000L),
-            snapshot("session-1", "builtin:overhead-press", MuscleGroup.SHOULDERS, 8, 1_000L),
-            snapshot("session-1", "builtin:bench-press", MuscleGroup.CHEST, 6, 1_000L)
+            snapshot("s1", "builtin:bench-press", MuscleGroup.CHEST, 8, 1_000L),
+            snapshot("s2", "builtin:bench-press", MuscleGroup.CHEST, 9, 2_000L),
+            snapshot("s3", "builtin:bench-press", MuscleGroup.CHEST, 10, 3_000L),
+            snapshot("s4", "builtin:bench-press", MuscleGroup.CHEST, 12, 4_000L)
         )
 
         val entries = buildFinishedEntries(snapshots)
 
-        assertEquals(3, entries.size)
-        assertEquals("Every row needs its own id", 3, entries.map { it.entryId }.distinct().size)
-        assertTrue(entries.all { it.sessionId == "session-1" })
+        assertEquals("Only one bar per activity", 1, entries.size)
+        assertEquals(1, entries.map { it.exerciseId }.distinct().size)
+        assertEquals("Only one bench bar rendered", 1, entries.map { it.entryId }.distinct().size)
+        assertEquals(4, entries.single().sessionCount)
     }
 
     @Test
-    fun newestFinishedExerciseComesFirst() {
-        val entries = buildFinishedEntries(
-            listOf(
-                snapshot("old", "builtin:bench-press", MuscleGroup.CHEST, 10, 1_000L),
-                snapshot("new", "builtin:overhead-press", MuscleGroup.SHOULDERS, 8, 2_000L)
-            )
+    fun activityBarShowsLatestEntryPreviewWhileKeepingAllEntriesCount() {
+        val snapshots = listOf(
+            snapshot("old", "builtin:bench-press", MuscleGroup.CHEST, 8, 1_000L, name = "Barbell Bench Press"),
+            snapshot("new", "builtin:bench-press", MuscleGroup.CHEST, 11, 5_000L, name = "Barbell Bench Press"),
+            snapshot("mid", "builtin:bench-press", MuscleGroup.CHEST, 10, 3_000L, name = "Barbell Bench Press")
         )
 
-        assertEquals("new", entries.first().sessionId)
-        assertEquals("old", entries.last().sessionId)
+        val bar = buildFinishedEntries(snapshots).single()
+
+        assertEquals(3, bar.sessionCount)
+        assertEquals(5_000L, bar.startedAt)
+        assertEquals("new", bar.sessionId)
+        assertEquals(listOf(11), bar.workingSets.map { it.reps })
+    }
+
+    @Test
+    fun distinctActivitiesHaveUniqueIdsAndNewestActivityComesFirst() {
+        val snapshots = listOf(
+            snapshot("bench-old", "builtin:bench-press", MuscleGroup.CHEST, 10, 1_000L),
+            snapshot("ohp-new", "builtin:overhead-press", MuscleGroup.SHOULDERS, 8, 2_000L),
+            snapshot("bench-mid", "builtin:bench-press", MuscleGroup.CHEST, 9, 1_500L),
+            // Legacy multi-exercise session: two exercises share sessionId
+            snapshot("legacy", "builtin:bench-press", MuscleGroup.CHEST, 7, 1_500L),
+            snapshot("legacy", "builtin:overhead-press", MuscleGroup.SHOULDERS, 6, 1_500L)
+        )
+
+        val entries = buildFinishedEntries(snapshots)
+
+        assertEquals(2, entries.size)
+        assertEquals(2, entries.map { it.entryId }.distinct().size)
+        assertEquals(2, entries.map { it.exerciseId }.distinct().size)
+        assertEquals("builtin:overhead-press", entries.first().exerciseId)
+        assertEquals("builtin:bench-press", entries.last().exerciseId)
+        assertEquals(3, entries.last().sessionCount)
+        assertEquals(2, entries.first().sessionCount)
     }
 
     @Test
@@ -80,5 +106,6 @@ class FinishedExerciseEntriesTest {
 
         assertEquals(1, entries.size)
         assertEquals("s3", entries.single().sessionId)
+        assertTrue(entries.single().sessionCount == 1)
     }
 }

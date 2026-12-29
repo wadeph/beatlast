@@ -28,6 +28,7 @@ import com.ironlog.app.sync.SyncCollections
 import com.ironlog.app.sync.SyncJson
 import com.ironlog.app.sync.SyncRecord
 import com.ironlog.app.sync.conflictRecordId
+import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -799,6 +800,117 @@ class WorkoutRepository(
                 sync = syncStore.nextMeta(session.sync, deleted = true)
             )
         )
+    }
+
+    /**
+     * Deletes one logged entry from Progress (from its long-press menu).
+     *
+     * Everything is soft-deleted with sync tombstones — session, session exercises and sets —
+     * so the intentional deletion propagates to Drive and is never resurrected by a merge.
+     */
+    suspend fun deleteFinishedEntry(sessionId: String) {
+        db.withTransaction {
+            val session = sessionDao.getById(sessionId) ?: return@withTransaction
+            sessionDao.upsert(
+                session.copy(
+                    restEndsAt = null,
+                    restTotalSeconds = 0,
+                    restExerciseName = null,
+                    sync = syncStore.nextMeta(session.sync, deleted = true)
+                )
+            )
+            sessionExerciseDao.getForSession(sessionId).forEach { se ->
+                sessionExerciseDao.upsert(
+                    se.copy(sync = syncStore.nextMeta(se.sync, deleted = true))
+                )
+            }
+            setDao.getForSession(sessionId).forEach { set ->
+                setDao.upsert(set.copy(sync = syncStore.nextMeta(set.sync, deleted = true)))
+            }
+        }
+    }
+
+    /**
+     * Saves edits made to an already-finished entry from the Edit page.
+     *
+     * Rounds with reps entered are marked completed and re-indexed contiguously; rounds left
+     * with zero reps are removed with tombstones. The original [SessionEntity.startedAt] and
+     * [SessionEntity.finishedAt] are kept so the entry stays on its original date and never
+     * turns into an in-progress workout. Returns false when no round has any reps.
+     */
+    suspend fun saveEditedSession(sessionId: String): Boolean = db.withTransaction {
+        val session = sessionDao.getById(sessionId) ?: return@withTransaction false
+        val workingSets = setDao.getForSession(sessionId)
+            .filter { SetType.fromName(it.type) == SetType.WORKING }
+        val entered = workingSets.filter { it.reps > 0 }.sortedBy { it.position }
+        if (entered.isEmpty()) return@withTransaction false
+
+        val now = clock()
+        workingSets.filter { it.reps <= 0 }.forEach { set ->
+            setDao.upsert(
+                set.copy(
+                    completed = false,
+                    completedAt = null,
+                    sync = syncStore.nextMeta(set.sync, deleted = true)
+                )
+            )
+        }
+        entered.forEachIndexed { index, set ->
+            setDao.upsert(
+                set.copy(
+                    position = index,
+                    completed = true,
+                    completedAt = set.completedAt ?: now,
+                    sync = syncStore.nextMeta(set.sync)
+                )
+            )
+        }
+        sessionDao.upsert(
+            session.copy(
+                restEndsAt = null,
+                restTotalSeconds = 0,
+                restExerciseName = null,
+                sync = syncStore.nextMeta(session.sync)
+            )
+        )
+        true
+    }
+
+    /**
+     * Restores the snapshot taken when an already-finished entry was opened for editing.
+     * Used when the user closes the Edit page without saving: typed-but-unsaved values are
+     * rolled back, newly added rounds are tombstoned and removed rounds are brought back.
+     */
+    suspend fun restoreSessionSnapshot(
+        sessionId: String,
+        originalSession: SessionEntity,
+        originalSets: List<SetEntity>
+    ) {
+        db.withTransaction {
+            val originalIds = originalSets.map { it.id }.toSet()
+            setDao.getForSession(sessionId)
+                .filter { it.id !in originalIds }
+                .forEach { added ->
+                    setDao.upsert(
+                        added.copy(sync = syncStore.nextMeta(added.sync, deleted = true))
+                    )
+                }
+            originalSets.forEach { original ->
+                val latestMeta = setDao.getById(original.id)?.sync ?: original.sync
+                setDao.upsert(
+                    original.copy(
+                        sync = syncStore.nextMeta(latestMeta, deleted = false)
+                    )
+                )
+            }
+            val currentSession = sessionDao.getById(sessionId)
+            val baseMeta = currentSession?.sync ?: originalSession.sync
+            sessionDao.upsert(
+                originalSession.copy(
+                    sync = syncStore.nextMeta(baseMeta, deleted = false)
+                )
+            )
+        }
     }
 
     /**
